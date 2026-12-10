@@ -10,11 +10,12 @@ import {
   Users,
 } from 'lucide-react';
 import { getGenderLabel, toDisplayDigits, TRANSLATIONS } from '../i18n.ts';
-import { apiFetch } from '../lib/api.ts';
-import { getOfflineVaultMeta, type OfflineVaultMeta } from '../lib/offline-db.ts';
+import { apiFetch, getOrCreateDeviceId } from '../lib/api.ts';
+import { getValidOfflineVaultMeta, type OfflineVaultMeta } from '../lib/offline-db.ts';
 import type {
   AppLanguage,
   AppPage,
+  AuthUser,
   DatasetInfo,
   SearchHistoryItem,
   VoterRecord,
@@ -45,6 +46,7 @@ interface DashboardSummary {
 
 interface DashboardViewProps {
   lang: AppLanguage;
+  user: AuthUser;
   isOnline: boolean;
   onNavigate: (page: AppPage) => void;
   onOpenVoter: (voter: VoterRecord) => void;
@@ -52,6 +54,7 @@ interface DashboardViewProps {
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   lang,
+  user,
   isOnline,
   onNavigate,
   onOpenVoter,
@@ -61,9 +64,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [vaultMeta, setVaultMeta] = useState<OfflineVaultMeta | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const canOcr = user.role === 'admin' || user.permissions.canImportOcr;
 
   useEffect(() => {
-    getOfflineVaultMeta().then(setVaultMeta);
+    getValidOfflineVaultMeta(user.uid, getOrCreateDeviceId()).then(setVaultMeta);
     if (!isOnline) {
       setLoading(false);
       return;
@@ -72,7 +76,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .then(setSummary)
       .catch((err) => setError(err instanceof Error ? err.message : 'Load failed'))
       .finally(() => setLoading(false));
-  }, [isOnline]);
+  }, [isOnline, user.uid]);
 
   const totalGender =
     summary?.genderBreakdown.reduce((acc, g) => acc + g.count, 0) || 1;
@@ -156,14 +160,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="mt-3 text-2xl font-bold font-mono-tabular text-slate-900 dark:text-white">
             {loading ? '...' : toDisplayDigits(summary?.pendingOcrCount ?? 0, lang)}
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('data')}
-            className="mt-1 inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline dark:text-blue-400 cursor-pointer"
-          >
-            <span>{lang === 'bn' ? 'PDF OCR ওয়ার্কবেঞ্চ' : 'Open PDF OCR'}</span>
-            <ArrowRight className="h-3 w-3" />
-          </button>
+          {canOcr && (
+            <button
+              type="button"
+              onClick={() => onNavigate('data')}
+              className="mt-1 inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline dark:text-blue-400 cursor-pointer"
+            >
+              <span>{lang === 'bn' ? 'PDF OCR ওয়ার্কবেঞ্চ' : 'Open PDF OCR'}</span>
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          )}
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -238,7 +244,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div key={`${row.area}-${row.wardNo}`} className="space-y-1">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-slate-700 dark:text-slate-300">
-                      {row.area} · {lang === 'bn' ? 'ওয়ার্ড' : 'Ward'}{' '}
+                      {row.area} · {lang === 'bn' ? 'ওয়ার্ড' : 'Ward'}{' '}
                       {toDisplayDigits(row.wardNo, lang)}
                     </span>
                     <span className="font-mono-tabular font-semibold text-slate-900 dark:text-white">

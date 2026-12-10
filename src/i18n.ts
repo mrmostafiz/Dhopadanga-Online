@@ -94,6 +94,7 @@ export const TRANSLATIONS = {
       partialMatch: 'আংশিক মিল (Partial)',
       exactMatch: 'সঠিক মিল (Exact)',
       perPage: 'প্রতি পৃষ্ঠায়',
+      perPageUnit: 'টি',
       page: 'পৃষ্ঠা',
       privacyMask: 'সংবেদনশীল তথ্য মাস্ক',
       exportExcel: 'এক্সেল (.xlsx) ডাউনলোড',
@@ -225,6 +226,7 @@ export const TRANSLATIONS = {
       partialMatch: 'Partial Match',
       exactMatch: 'Exact Match',
       perPage: 'Per page',
+      perPageUnit: '',
       page: 'Page',
       privacyMask: 'Mask Sensitive Info',
       exportExcel: 'Export Excel (.xlsx)',
@@ -300,4 +302,36 @@ export function toDisplayDigits(val: string | number, lang: AppLanguage): string
     '9': '৯',
   };
   return s.replace(/[0-9]/g, (d) => map[d] ?? d);
+}
+
+const BN_DIGIT_TO_EN_MAP: Record<string, string> = {
+  '০': '0',
+  '১': '1',
+  '২': '2',
+  '৩': '3',
+  '৪': '4',
+  '৫': '5',
+  '৬': '6',
+  '৭': '7',
+  '৮': '8',
+  '৯': '9',
+};
+
+export function normalizeDigitsToEnBrowser(input: string): string {
+  return input.normalize('NFC').replace(/[০-৯]/g, (d) => BN_DIGIT_TO_EN_MAP[d] ?? d);
+}
+
+export function normalizeSearchString(input: string | null | undefined): string {
+  if (!input) return '';
+  return normalizeDigitsToEnBrowser(
+    input
+      .replace(/[\u200B\uFEFF]/g, '')
+      .replace(/\u09C7\u09BE/g, '\u09CB')
+      .replace(/\u09C7\u09D7/g, '\u09CC')
+      .replace(/(^|\s)মো[:;](?=\s|$)/g, '$1মোঃ')
+  )
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 }

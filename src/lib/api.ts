@@ -66,20 +66,59 @@ export async function apiFetch<T = unknown>(
   headers.set('x-device-label', deviceLabel);
   headers.set('x-device-platform', platform);
 
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(input, { ...init, headers });
-  const data = await res.json().catch(() => ({}));
+  const res = await fetch(input, {
+    cache: 'no-store',
+    ...init,
+    headers,
+  });
+  const rawText = await res.text();
+  let data: Record<string, unknown> = {};
+  let jsonParseFailed = false;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      jsonParseFailed = true;
+    }
+  }
+
+  if (jsonParseFailed && res.ok) {
+    const looksHtml = /^\s*</.test(rawText);
+    const err = new Error(
+      looksHtml
+        ? 'Temporary server/proxy interruption (HTML response). Retrying...'
+        : 'Unexpected response format from server. Please try again.'
+    ) as Error & { status?: number; retryable?: boolean };
+    err.status = 502;
+    err.retryable = true;
+    throw err;
+  }
+
   if (!res.ok) {
     const errMsg =
-      typeof (data as { error?: string }).error === 'string'
-        ? (data as { error: string }).error
-        : `Request failed (${res.status})`;
-    const err = new Error(errMsg) as Error & { status?: number; code?: string };
+      typeof data.error === 'string'
+        ? data.error
+        : res.status === 413
+          ? 'Uploaded page or file payload is too large for one request.'
+          : res.status === 504 || res.status === 502 || res.status === 503
+            ? `Server temporarily busy (${res.status}). Please retry.`
+            : `Request failed (${res.status})`;
+    const err = new Error(errMsg) as Error & {
+      status?: number;
+      code?: string;
+      retryable?: boolean;
+    };
     err.status = res.status;
-    err.code = (data as { code?: string }).code;
+    err.code = typeof data.code === 'string' ? data.code : undefined;
+    err.retryable =
+      Boolean(data.retryable) || [429, 502, 503, 504].includes(res.status);
     throw err;
   }
   return data as T;

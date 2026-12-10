@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bookmark,
   Briefcase,
@@ -27,6 +27,7 @@ import {
 import {
   getGenderLabel,
   getParentsStatusLabel,
+  normalizeSearchString,
   toDisplayDigits,
   TRANSLATIONS,
 } from '../i18n.ts';
@@ -56,6 +57,7 @@ interface VoterSearchAndResultsProps {
   lang: AppLanguage;
   user: AuthUser;
   isOnline: boolean;
+  dataRevision?: number;
   mode: 'search' | 'results';
   filters: SearchFilters;
   setFilters: React.Dispatch<React.SetStateAction<SearchFilters>>;
@@ -71,6 +73,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
   lang,
   user,
   isOnline,
+  dataRevision = 0,
   mode,
   filters,
   setFilters,
@@ -103,6 +106,10 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [exporting, setExporting] = useState(false);
 
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const hasMountedRef = useRef(false);
+
   const canExport = user.role === 'admin' || user.permissions.canExportExcel;
   const canSearchSensitive =
     user.role === 'admin' || user.permissions.canViewSensitive;
@@ -112,9 +119,14 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
     apiFetch<FilterMetadata>('/api/voters/filters')
       .then(setMeta)
       .catch(() => {});
-  }, [isOnline]);
+  }, [isOnline, dataRevision]);
 
   const executeSearch = async (targetPage = page, saveHistory = false) => {
+    const seq = ++requestSeqRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError('');
     try {
@@ -123,21 +135,30 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
           user.uid,
           getOrCreateDeviceId()
         );
+        if (seq !== requestSeqRef.current) return;
+
+        const normExact = (a: string | null | undefined, b: string) =>
+          normalizeSearchString(a) === normalizeSearchString(b);
+
+        const match = (val: string | null | undefined, needle: string) => {
+          const b = normalizeSearchString(needle);
+          if (!b) return true;
+          const a = normalizeSearchString(val);
+          return filters.matchMode === 'exact' ? a === b : a.includes(b);
+        };
+
         const filtered = offlineList.filter((r) => {
-          const match = (val: string | null | undefined, needle: string) => {
-            if (!needle.trim()) return true;
-            const a = (val || '').toLowerCase();
-            const b = needle.trim().toLowerCase();
-            return filters.matchMode === 'exact' ? a === b : a.includes(b);
-          };
-          if (filters.area !== 'all' && r.area !== filters.area) return false;
+          if (filters.datasetId !== 'all' && String(r.datasetId || '') !== filters.datasetId) {
+            return false;
+          }
+          if (filters.area !== 'all' && !normExact(r.area, filters.area)) return false;
           if (filters.gender !== 'all' && r.gender !== filters.gender) return false;
-          if (filters.wardNo !== 'all' && r.wardNo !== filters.wardNo) return false;
-          if (filters.district !== 'all' && r.district !== filters.district) return false;
-          if (filters.upazila !== 'all' && r.upazila !== filters.upazila) return false;
+          if (filters.wardNo !== 'all' && !normExact(r.wardNo, filters.wardNo)) return false;
+          if (filters.district !== 'all' && !normExact(r.district, filters.district)) return false;
+          if (filters.upazila !== 'all' && !normExact(r.upazila, filters.upazila)) return false;
           if (
             filters.unionMunicipality !== 'all' &&
-            r.unionMunicipality !== filters.unionMunicipality
+            !normExact(r.unionMunicipality, filters.unionMunicipality)
           ) {
             return false;
           }
@@ -184,22 +205,42 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
         grandTotal: number;
         page: number;
         totalPages: number;
-      }>(`/api/voters/search?${params.toString()}`);
+      }>(`/api/voters/search?${params.toString()}`, {
+        signal: controller.signal,
+      });
 
+      if (seq !== requestSeqRef.current) return;
       setRecords(res.records);
       setTotal(res.total);
       setGrandTotal(res.grandTotal);
       setTotalPages(res.totalPages);
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      if (seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Search failed.');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    executeSearch(page, false);
-  }, [filters, page, limit, isOnline]);
+    if (!hasMountedRef.current) {
+      hasMountedRef.current = true;
+      executeSearch(page, false);
+      return () => {
+        abortRef.current?.abort();
+      };
+    }
+    const timer = window.setTimeout(() => {
+      executeSearch(page, false);
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      abortRef.current?.abort();
+    };
+  }, [filters, page, limit, isOnline, dataRevision]);
 
   const handleReset = () => {
     setFilters(EMPTY_FILTERS);
@@ -269,7 +310,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
           <div className="min-w-0">
             <h1 className="text-base font-bold text-slate-900 dark:text-white truncate">
               {filters.wardNo !== 'all'
-                ? `${toDisplayDigits(filters.wardNo, lang)} ${lang === 'bn' ? 'নং ওয়ার্ড' : 'Ward'}`
+                ? `${toDisplayDigits(filters.wardNo, lang)} ${lang === 'bn' ? 'নং ওয়ার্ড' : 'Ward'}`
                 : lang === 'bn'
                   ? 'অনুমোদিত ভোটার তালিকা'
                   : 'Authorized Voter Roll'}
@@ -640,7 +681,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
                 }}
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800"
               >
-                <option value="all">{lang === 'bn' ? 'সব ইউনিয়ন' : 'All Unions'}</option>
+                <option value="all">{lang === 'bn' ? 'সব ইউনিয়ন' : 'All Unions'}</option>
                 {meta.unions.map((u) => (
                   <option key={u} value={u}>
                     {u}
@@ -660,7 +701,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
                 }}
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800"
               >
-                <option value="all">{lang === 'bn' ? 'সব ওয়ার্ড' : 'All Wards'}</option>
+                <option value="all">{lang === 'bn' ? 'সব ওয়ার্ড' : 'All Wards'}</option>
                 {meta.wards.map((w) => (
                   <option key={w} value={w}>
                     {w}
@@ -764,9 +805,18 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
               }}
               className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium dark:border-slate-700 dark:bg-slate-800"
             >
-              <option value={10}>{toDisplayDigits(10, lang)}টি</option>
-              <option value={25}>{toDisplayDigits(25, lang)}টি</option>
-              <option value={50}>{toDisplayDigits(50, lang)}টি</option>
+              <option value={10}>
+                {toDisplayDigits(10, lang)}
+                {t.search.perPageUnit}
+              </option>
+              <option value={25}>
+                {toDisplayDigits(25, lang)}
+                {t.search.perPageUnit}
+              </option>
+              <option value={50}>
+                {toDisplayDigits(50, lang)}
+                {t.search.perPageUnit}
+              </option>
             </select>
           </div>
 
@@ -970,7 +1020,7 @@ export const VoterSearchAndResults: React.FC<VoterSearchAndResultsProps> = ({
                     </span>
                     <span className="text-xs leading-relaxed">
                       {maskOnScreen
-                        ? `${rec.area}, ${lang === 'bn' ? 'ওয়ার্ড' : 'Ward'} ${toDisplayDigits(rec.wardNo, lang)}, ${rec.upazila}`
+                        ? `${rec.area}, ${lang === 'bn' ? 'ওয়ার্ড' : 'Ward'} ${toDisplayDigits(rec.wardNo, lang)}, ${rec.upazila}`
                         : rec.houseAddress || `${rec.area}, ${rec.upazila}`}
                     </span>
                   </div>

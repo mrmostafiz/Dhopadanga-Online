@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
@@ -27,6 +27,108 @@ import type {
 } from '../types.ts';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
+
+const MAX_OCR_IMAGE_DIMENSION = 2000;
+// Keep each encoded page JPEG under ~2.4 MB binary (~3.2M base64 chars) for fast proxy upload
+const MAX_OCR_BASE64_CHARS = 3_200_000;
+const MAX_CACHED_PREVIEWS = 12;
+const IMPORT_CHUNK_SIZE = 1000;
+
+interface OcrPageTask {
+  pageNumber: number;
+  getPayload: () => Promise<{ dataUrl: string; mimeType: string }>;
+}
+
+function encodeCompactJpeg(canvas: HTMLCanvasElement): string {
+  const qualities = [0.85, 0.74, 0.64];
+  let best = '';
+  for (const q of qualities) {
+    best = canvas.toDataURL('image/jpeg', q);
+    if (best.length <= MAX_OCR_BASE64_CHARS) {
+      return best;
+    }
+  }
+
+  // Downscale slightly if a dense high-DPI scan is still oversized
+  const maxDim = Math.max(canvas.width, canvas.height, 1);
+  if (maxDim > 1550) {
+    const scale = 1550 / maxDim;
+    const scaled = document.createElement('canvas');
+    scaled.width = Math.max(1, Math.round(canvas.width * scale));
+    scaled.height = Math.max(1, Math.round(canvas.height * scale));
+    const sctx = scaled.getContext('2d');
+    if (sctx) {
+      sctx.fillStyle = '#ffffff';
+      sctx.fillRect(0, 0, scaled.width, scaled.height);
+      sctx.drawImage(canvas, 0, 0, scaled.width, scaled.height);
+      best = scaled.toDataURL('image/jpeg', 0.74);
+    }
+    scaled.width = 0;
+    scaled.height = 0;
+  }
+
+  return best;
+}
+
+async function renderPdfPageToJpeg(page: pdfjsLib.PDFPageProxy): Promise<string> {
+  const baseViewport = page.getViewport({ scale: 1 });
+  const maxBaseSide = Math.max(baseViewport.width, baseViewport.height, 1);
+  const targetScale = Math.min(2.0, Math.max(1.5, MAX_OCR_IMAGE_DIMENSION / maxBaseSide));
+  const viewport = page.getViewport({ scale: targetScale });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(viewport.width));
+  canvas.height = Math.max(1, Math.round(viewport.height));
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+
+    // Fill solid white background so transparent PDFs never render black in JPEG
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+    return encodeCompactJpeg(canvas);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+async function normalizeImageFileToJpeg(file: File): Promise<{ dataUrl: string; mimeType: string }> {
+  const objectUrl = URL.createObjectURL(file);
+  const canvas = document.createElement('canvas');
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode image file.'));
+      el.src = objectUrl;
+    });
+    const maxSide = Math.max(img.naturalWidth || 1, img.naturalHeight || 1);
+    const scale = maxSide > MAX_OCR_IMAGE_DIMENSION ? MAX_OCR_IMAGE_DIMENSION / maxSide : 1;
+    const width = Math.max(1, Math.round((img.naturalWidth || 800) * scale));
+    const height = Math.max(1, Math.round((img.naturalHeight || 800) * scale));
+
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context unavailable.');
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+    return {
+      dataUrl: encodeCompactJpeg(canvas),
+      mimeType: 'image/jpeg',
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 interface ImportBatchInfo {
   id: number;
@@ -67,12 +169,13 @@ export const DataAndOcrView: React.FC<{
     sourceAuthority: 'Bangladesh Election Commission — Authorized Ward Roll',
     district: 'লক্ষ্মীপুর',
     upazila: 'লক্ষ্মীপুর সদর',
-    unionMunicipality: 'লাহারকান্দি ইউনিয়ন',
+    unionMunicipality: 'লাহারকান্দি ইউনিয়ন',
     wardNo: '৩',
     area: 'হাবিবপুর',
     defaultGender: 'male',
   });
   const [committing, setCommitting] = useState(false);
+  const [verifyingAll, setVerifyingAll] = useState(false);
 
   // Import state
   const [previewRows, setPreviewRows] = useState<Array<Record<string, unknown>>>([]);
@@ -80,6 +183,7 @@ export const DataAndOcrView: React.FC<{
   const [importFormat, setImportFormat] = useState('csv');
   const [importDatasetName, setImportDatasetName] = useState('');
   const [importing, setImporting] = useState(false);
+  const [importProgressText, setImportProgressText] = useState('');
   const [importResult, setImportResult] = useState<ImportBatchInfo | null>(null);
 
   // Datasets state
@@ -87,6 +191,14 @@ export const DataAndOcrView: React.FC<{
   const [batches, setBatches] = useState<ImportBatchInfo[]>([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [totalTaskPages, setTotalTaskPages] = useState(0);
+  const activePdfTaskRef = useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null);
+  const pageTasksMapRef = useRef<Record<number, OcrPageTask>>({});
+  const [pendingRetryBatch, setPendingRetryBatch] = useState<{
+    jobId: number;
+    pages: OcrPageTask[];
+    startIdx: number;
+  } | null>(null);
 
   const loadJobsAndDatasets = async () => {
     try {
@@ -104,14 +216,260 @@ export const DataAndOcrView: React.FC<{
 
   useEffect(() => {
     loadJobsAndDatasets();
+    return () => {
+      if (activePdfTaskRef.current) {
+        activePdfTaskRef.current.destroy().catch(() => {});
+        activePdfTaskRef.current = null;
+      }
+    };
   }, []);
 
   const loadJobDrafts = async (jobId: number) => {
-    const res = await apiFetch<{ job: OcrJobItem; drafts: OcrDraftItem[] }>(
-      `/api/ocr/jobs/${jobId}/drafts`
+    setError('');
+    if (activeJob?.id !== jobId) {
+      setPagePreviews({});
+      setTotalTaskPages(0);
+      pageTasksMapRef.current = {};
+      setPendingRetryBatch(null);
+    }
+    try {
+      const res = await apiFetch<{ job: OcrJobItem; drafts?: OcrDraftItem[] }>(
+        `/api/ocr/jobs/${jobId}/drafts`
+      );
+      if (res?.job) setActiveJob(res.job);
+      setDrafts(Array.isArray(res?.drafts) ? res.drafts : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load OCR drafts.');
+    }
+  };
+
+  const cachePagePreview = (pageNumber: number, dataUrl: string) => {
+    if (!dataUrl) return;
+    setPagePreviews((prev) => {
+      const next: Record<number, string> = { ...prev, [pageNumber]: dataUrl };
+      const keys = Object.keys(next).map(Number);
+      if (keys.length > MAX_CACHED_PREVIEWS) {
+        keys.sort((a, b) => a - b);
+        for (const k of keys.slice(0, keys.length - MAX_CACHED_PREVIEWS)) {
+          if (k !== selectedPagePreview && k !== pageNumber) {
+            delete next[k];
+          }
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleSelectPagePreview = async (pageNum: number) => {
+    setSelectedPagePreview(pageNum);
+    if (!pagePreviews[pageNum] && pageTasksMapRef.current[pageNum]) {
+      try {
+        const rendered = await pageTasksMapRef.current[pageNum].getPayload();
+        if (rendered.dataUrl) {
+          cachePagePreview(pageNum, rendered.dataUrl);
+        }
+      } catch {
+        // Ignore transient preview render failure
+      }
+    }
+  };
+
+  const extractSinglePageWithRetry = async (
+    jobId: number,
+    pg: OcrPageTask
+  ) => {
+    const payload = await pg.getPayload();
+    if (!payload.dataUrl) {
+      throw new Error(
+        lang === 'bn'
+          ? `পৃষ্ঠা ${toDisplayDigits(pg.pageNumber, lang)} রেন্ডার করা যায়নি।`
+          : `Could not render page ${pg.pageNumber}.`
+      );
+    }
+    cachePagePreview(pg.pageNumber, payload.dataUrl);
+
+    for (let clientTry = 0; clientTry < 3; clientTry++) {
+      try {
+        return await apiFetch<{
+          job: OcrJobItem;
+          drafts: OcrDraftItem[];
+        }>(`/api/ocr/jobs/${jobId}/extract-page`, {
+          method: 'POST',
+          body: JSON.stringify({
+            pageNumber: pg.pageNumber,
+            imageBase64: payload.dataUrl,
+            mimeType: payload.mimeType,
+            context: ocrContext,
+          }),
+        });
+      } catch (pageErr) {
+        const msg = pageErr instanceof Error ? pageErr.message.toLowerCase() : '';
+        const errRetryable =
+          typeof pageErr === 'object' &&
+          pageErr !== null &&
+          'retryable' in pageErr &&
+          Boolean((pageErr as { retryable?: boolean }).retryable);
+        const isTransient =
+          errRetryable ||
+          msg.includes('503') ||
+          msg.includes('502') ||
+          msg.includes('504') ||
+          msg.includes('429') ||
+          msg.includes('high demand') ||
+          msg.includes('temporarily busy') ||
+          msg.includes('unavailable') ||
+          msg.includes('rate limit') ||
+          msg.includes('unexpected response') ||
+          msg.includes('html response') ||
+          msg.includes('failed to fetch') ||
+          msg.includes('network') ||
+          msg.includes('timeout') ||
+          msg.includes('aborted');
+        if (isTransient && clientTry < 2) {
+          await new Promise((r) => setTimeout(r, 1500 * (clientTry + 1)));
+          continue;
+        }
+        throw pageErr;
+      }
+    }
+    throw new Error('OCR page extraction failed.');
+  };
+
+  const mergeSortedDrafts = (prev: OcrDraftItem[], incoming: OcrDraftItem[]): OcrDraftItem[] => {
+    if (incoming.length === 0) return prev;
+    const byId = new Map<number, OcrDraftItem>();
+    for (const d of prev) byId.set(d.id, d);
+    for (const d of incoming) byId.set(d.id, d);
+    return Array.from(byId.values()).sort(
+      (a, b) => a.pageNumber - b.pageNumber || a.id - b.id
     );
-    setActiveJob(res.job);
-    setDrafts(res.drafts);
+  };
+
+  const runPageExtractionSequence = async (
+    jobId: number,
+    pageTasks: OcrPageTask[],
+    startIdx = 0
+  ) => {
+    setPendingRetryBatch(null);
+    setError('');
+    if (startIdx >= pageTasks.length) return;
+
+    let completedCount = startIdx;
+    const updateProgress = (labelPageNumber: number) => {
+      setOcrProgress({
+        running: true,
+        current: Math.min(pageTasks.length, completedCount + 1),
+        total: pageTasks.length,
+        statusText:
+          lang === 'bn'
+            ? `পৃষ্ঠা ${toDisplayDigits(labelPageNumber, lang)}/${toDisplayDigits(pageTasks.length, lang)} থেকে বাংলা ওসিআর এক্সট্রাক্ট হচ্ছে...`
+            : `Extracting Bengali voter records from page ${labelPageNumber}/${pageTasks.length}...`,
+      });
+    };
+
+    // Probe the first pending page sequentially so any rate-limit cooldown triggers once cleanly
+    const firstPage = pageTasks[startIdx];
+    updateProgress(firstPage.pageNumber);
+    try {
+      const firstRes = await extractSinglePageWithRetry(jobId, firstPage);
+      if (firstRes.job) setActiveJob(firstRes.job);
+      const firstDrafts = Array.isArray(firstRes.drafts) ? firstRes.drafts : [];
+      setDrafts((prev) => mergeSortedDrafts(prev, firstDrafts));
+      completedCount += 1;
+    } catch (err) {
+      setPendingRetryBatch({ jobId, pages: pageTasks, startIdx });
+      throw err;
+    }
+
+    // Extract remaining pages concurrently (2 workers) for fast throughput & bounded RAM
+    const remaining = pageTasks.slice(startIdx + 1);
+    if (remaining.length > 0) {
+      let nextCursor = 0;
+      let firstErrorIdx = -1;
+      let firstError: unknown = null;
+
+      const worker = async () => {
+        while (nextCursor < remaining.length && firstError === null) {
+          const localIdx = nextCursor++;
+          const globalIdx = startIdx + 1 + localIdx;
+          const pg = remaining[localIdx];
+          updateProgress(pg.pageNumber);
+          try {
+            const res = await extractSinglePageWithRetry(jobId, pg);
+            if (res.job) setActiveJob(res.job);
+            const newDrafts = Array.isArray(res.drafts) ? res.drafts : [];
+            setDrafts((prev) => mergeSortedDrafts(prev, newDrafts));
+            completedCount += 1;
+          } catch (err) {
+            if (firstError === null) {
+              firstError = err;
+              firstErrorIdx = globalIdx;
+            } else {
+              firstErrorIdx = Math.min(firstErrorIdx, globalIdx);
+            }
+            break;
+          }
+        }
+      };
+
+      const concurrency = Math.min(2, remaining.length);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+      if (firstError !== null) {
+        setPendingRetryBatch({
+          jobId,
+          pages: pageTasks,
+          startIdx: firstErrorIdx >= 0 ? firstErrorIdx : startIdx + 1,
+        });
+        throw firstError;
+      }
+    }
+
+    setPendingRetryBatch(null);
+    setNotice(
+      lang === 'bn'
+        ? 'পিডিএফ থেকে বাংলা তথ্য এক্সট্রাকশন সম্পন্ন হয়েছে। নিচে ভুল থাকলে সংশোধন করে ডেটাবেসে সংরক্ষণ করুন।'
+        : 'Bengali PDF OCR extraction complete. Review warnings, correct any fields, and commit to PostgreSQL.'
+    );
+    loadJobsAndDatasets();
+  };
+
+  const handleOcrError = (err: unknown) => {
+    const rawMsg = err instanceof Error ? err.message : 'PDF OCR extraction failed.';
+    const lower = rawMsg.toLowerCase();
+    const isBusyOrProxy =
+      lower.includes('503') ||
+      lower.includes('502') ||
+      lower.includes('504') ||
+      lower.includes('high demand') ||
+      lower.includes('temporarily busy') ||
+      lower.includes('unavailable') ||
+      lower.includes('unexpected response') ||
+      lower.includes('html response') ||
+      lower.includes('timeout') ||
+      lower.includes('aborted');
+    if (isBusyOrProxy) {
+      setError(
+        lang === 'bn'
+          ? 'সার্ভারের সাময়িক চাপ বা সংযোগ বিঘ্নের কারণে এই পৃষ্ঠার অনুরোধটি সম্পন্ন হয়নি। যে পৃষ্ঠায় থেমেছে সেখান থেকেই চালিয়ে নিতে "পুনরায় চেষ্টা করুন" চাপুন।'
+          : 'Temporary server load or connection interruption prevented completing this page. Click Retry to resume seamlessly from this page.'
+      );
+    } else {
+      setError(rawMsg);
+    }
+    loadJobsAndDatasets();
+  };
+
+  const handleRetryPendingBatch = async () => {
+    if (!pendingRetryBatch) return;
+    const batch = pendingRetryBatch;
+    try {
+      await runPageExtractionSequence(batch.jobId, batch.pages, batch.startIdx);
+    } catch (err) {
+      handleOcrError(err);
+    } finally {
+      setOcrProgress({ running: false, current: 0, total: 0, statusText: '' });
+    }
   };
 
   const handlePdfOrImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -119,12 +477,22 @@ export const DataAndOcrView: React.FC<{
     if (!files || files.length === 0) return;
     setError('');
     setNotice('');
+    setPendingRetryBatch(null);
 
-    const file = files[0];
-    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    const fileList = Array.from(files);
+    const firstFile = fileList[0];
+    const isPdf =
+      firstFile.type === 'application/pdf' ||
+      firstFile.name.toLowerCase().endsWith('.pdf');
 
     try {
-      const pageImages: Array<{ pageNumber: number; dataUrl: string; mimeType: string }> = [];
+      if (activePdfTaskRef.current) {
+        await activePdfTaskRef.current.destroy().catch(() => {});
+        activePdfTaskRef.current = null;
+      }
+
+      const pageTasks: OcrPageTask[] = [];
+      let firstPreviewUrl = '';
 
       if (isPdf) {
         setOcrProgress({
@@ -132,57 +500,79 @@ export const DataAndOcrView: React.FC<{
           current: 0,
           total: 1,
           statusText:
-            lang === 'bn' ? 'PDF পৃষ্ঠাগুলো রেন্ডার হচ্ছে...' : 'Rendering PDF pages...',
+            lang === 'bn' ? 'PDF ফাইল পড়া হচ্ছে...' : 'Reading PDF document...',
         });
-        const buf = await file.arrayBuffer();
-        const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
-        const maxPages = Math.min(pdf.numPages, 25);
+        const buf = await firstFile.arrayBuffer();
+        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+        activePdfTaskRef.current = loadingTask;
+        const pdf = await loadingTask.promise;
 
-        for (let p = 1; p <= maxPages; p++) {
-          const page = await pdf.getPage(p);
-          const viewport = page.getViewport({ scale: 2.0 });
-          const canvas = document.createElement('canvas');
-          const ctx = canvas.getContext('2d');
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
-          if (ctx) {
-            await page.render({ canvasContext: ctx, viewport, canvas }).promise;
-            pageImages.push({
-              pageNumber: p,
-              dataUrl: canvas.toDataURL('image/jpeg', 0.9),
-              mimeType: 'image/jpeg',
-            });
-          }
+        for (let p = 1; p <= pdf.numPages; p++) {
+          pageTasks.push({
+            pageNumber: p,
+            getPayload: async () => {
+              const page = await pdf.getPage(p);
+              try {
+                const dataUrl = await renderPdfPageToJpeg(page);
+                return { dataUrl, mimeType: 'image/jpeg' };
+              } finally {
+                try {
+                  page.cleanup();
+                } catch {
+                  // ignore cleanup errors
+                }
+              }
+            },
+          });
+        }
+
+        if (pageTasks.length > 0) {
+          const firstRendered = await pageTasks[0].getPayload();
+          firstPreviewUrl = firstRendered.dataUrl;
         }
       } else {
-        for (let i = 0; i < files.length; i++) {
-          const imgFile = files[i];
-          const dataUrl = await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.readAsDataURL(imgFile);
+        setOcrProgress({
+          running: true,
+          current: 0,
+          total: fileList.length,
+          statusText:
+            lang === 'bn' ? 'ছবি অপ্টিমাইজ করা হচ্ছে...' : 'Preparing uploaded images...',
+        });
+        fileList.forEach((file, idx) => {
+          pageTasks.push({
+            pageNumber: idx + 1,
+            getPayload: () => normalizeImageFileToJpeg(file),
           });
-          pageImages.push({
-            pageNumber: i + 1,
-            dataUrl,
-            mimeType: imgFile.type || 'image/png',
-          });
+        });
+        if (pageTasks.length > 0) {
+          const firstRendered = await pageTasks[0].getPayload();
+          firstPreviewUrl = firstRendered.dataUrl;
         }
       }
 
-      const previewMap: Record<number, string> = {};
-      pageImages.forEach((p) => {
-        previewMap[p.pageNumber] = p.dataUrl;
-      });
-      setPagePreviews(previewMap);
+      if (pageTasks.length === 0) {
+        throw new Error(
+          lang === 'bn'
+            ? 'কোনো পৃষ্ঠা বা ছবি পড়া যায়নি।'
+            : 'No readable PDF pages or images were found.'
+        );
+      }
+
+      const taskMap: Record<number, OcrPageTask> = {};
+      for (const task of pageTasks) {
+        taskMap[task.pageNumber] = task;
+      }
+      pageTasksMapRef.current = taskMap;
+      setTotalTaskPages(pageTasks.length);
+      setPagePreviews(firstPreviewUrl ? { 1: firstPreviewUrl } : {});
       setSelectedPagePreview(1);
 
       const created = await apiFetch<{ job: OcrJobItem }>('/api/ocr/jobs', {
         method: 'POST',
         body: JSON.stringify({
-          fileName: file.name,
-          totalPages: pageImages.length,
-          datasetName: ocrContext.datasetName || file.name.replace(/\.[^.]+$/, ''),
+          fileName: firstFile.name,
+          totalPages: pageTasks.length,
+          datasetName: ocrContext.datasetName || firstFile.name.replace(/\.[^.]+$/, ''),
           sourceAuthority: ocrContext.sourceAuthority,
           district: ocrContext.district,
           upazila: ocrContext.upazila,
@@ -195,44 +585,11 @@ export const DataAndOcrView: React.FC<{
       setActiveJob(created.job);
       setDrafts([]);
 
-      for (let idx = 0; idx < pageImages.length; idx++) {
-        const pg = pageImages[idx];
-        setOcrProgress({
-          running: true,
-          current: idx + 1,
-          total: pageImages.length,
-          statusText:
-            lang === 'bn'
-              ? `পৃষ্ঠা ${toDisplayDigits(pg.pageNumber, lang)}/${toDisplayDigits(pageImages.length, lang)} থেকে বাংলা ওসিআর এক্সট্রাক্ট হচ্ছে...`
-              : `Extracting Bengali voter records from page ${pg.pageNumber}/${pageImages.length}...`,
-        });
-
-        const res = await apiFetch<{
-          job: OcrJobItem;
-          drafts: OcrDraftItem[];
-        }>(`/api/ocr/jobs/${created.job.id}/extract-page`, {
-          method: 'POST',
-          body: JSON.stringify({
-            pageNumber: pg.pageNumber,
-            imageBase64: pg.dataUrl,
-            mimeType: pg.mimeType,
-            context: ocrContext,
-          }),
-        });
-
-        setActiveJob(res.job);
-        setDrafts((prev) => [...prev, ...res.drafts]);
-      }
-
-      setNotice(
-        lang === 'bn'
-          ? 'পিডিএফ থেকে বাংলা তথ্য এক্সট্রাকশন সম্পন্ন হয়েছে। নিচে ভুল থাকলে সংশোধন করে ডেটাবেসে সংরক্ষণ করুন।'
-          : 'Bengali PDF OCR extraction complete. Review warnings, correct any fields, and commit to PostgreSQL.'
-      );
-      loadJobsAndDatasets();
+      await runPageExtractionSequence(created.job.id, pageTasks, 0);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'PDF OCR extraction failed.');
+      handleOcrError(err);
     } finally {
+      e.target.value = '';
       setOcrProgress({ running: false, current: 0, total: 0, statusText: '' });
     }
   };
@@ -241,14 +598,46 @@ export const DataAndOcrView: React.FC<{
     draft: OcrDraftItem,
     patch: Partial<OcrDraftItem>
   ) => {
-    const res = await apiFetch<{ draft: OcrDraftItem }>(
-      `/api/ocr/drafts/${draft.id}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      }
-    );
-    setDrafts((prev) => prev.map((d) => (d.id === draft.id ? res.draft : d)));
+    setError('');
+    try {
+      const res = await apiFetch<{ draft: OcrDraftItem }>(
+        `/api/ocr/drafts/${draft.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }
+      );
+      setDrafts((prev) => prev.map((d) => (d.id === draft.id ? res.draft : d)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update draft.');
+    }
+  };
+
+  const handleVerifyAll = async () => {
+    if (!activeJob) return;
+    setVerifyingAll(true);
+    setError('');
+    try {
+      await apiFetch(`/api/ocr/jobs/${activeJob.id}/verify-all`, {
+        method: 'POST',
+      });
+      setDrafts((prev) =>
+        prev.map((d) =>
+          d.reviewStatus === 'committed'
+            ? d
+            : { ...d, hasWarning: false, reviewStatus: 'approved' }
+        )
+      );
+      setNotice(
+        lang === 'bn'
+          ? 'সব খসড়া রেকর্ড যাচাইকৃত হিসেবে চিহ্নিত হয়েছে।'
+          : 'All draft records marked as verified.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk verify failed.');
+    } finally {
+      setVerifyingAll(false);
+    }
   };
 
   const handleCommitJob = async () => {
@@ -322,24 +711,74 @@ export const DataAndOcrView: React.FC<{
       setImportDatasetName(file.name.replace(/\.[^.]+$/, ''));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not parse file.');
+    } finally {
+      e.target.value = '';
     }
   };
 
   const handleRunImport = async () => {
     if (previewRows.length === 0) return;
     setImporting(true);
+    setImportProgressText('');
     setError('');
     try {
-      const res = await apiFetch<{ batch: ImportBatchInfo }>('/api/import/batch', {
-        method: 'POST',
-        body: JSON.stringify({
-          fileName: importFileName,
-          format: importFormat,
-          datasetName: importDatasetName || importFileName,
-          rows: previewRows,
-        }),
-      });
-      setImportResult(res.batch);
+      let datasetId = 0;
+      let totalInserted = 0;
+      let totalDuplicates = 0;
+      let totalErrors = 0;
+      const combinedErrors: Array<{ row: number; reason: string }> = [];
+      let lastBatch: ImportBatchInfo | null = null;
+      const totalChunks = Math.ceil(previewRows.length / IMPORT_CHUNK_SIZE);
+
+      for (let i = 0; i < previewRows.length; i += IMPORT_CHUNK_SIZE) {
+        const chunkIdx = Math.floor(i / IMPORT_CHUNK_SIZE) + 1;
+        setImportProgressText(
+          lang === 'bn'
+            ? `ব্যাচ ${toDisplayDigits(chunkIdx, lang)}/${toDisplayDigits(totalChunks, lang)} ইমপোর্ট হচ্ছে...`
+            : `Importing chunk ${chunkIdx}/${totalChunks}...`
+        );
+        const chunkRows = previewRows.slice(i, i + IMPORT_CHUNK_SIZE);
+        const res = await apiFetch<{
+          batch: ImportBatchInfo & { datasetId?: number | null };
+        }>('/api/import/batch', {
+          method: 'POST',
+          body: JSON.stringify({
+            fileName: importFileName,
+            format: importFormat,
+            datasetName: importDatasetName || importFileName,
+            ...(datasetId > 0 ? { datasetId } : {}),
+            rows: chunkRows,
+          }),
+        });
+        if (!datasetId && res.batch?.datasetId) {
+          datasetId = Number(res.batch.datasetId);
+        }
+        lastBatch = res.batch;
+        totalInserted += Number(res.batch?.insertedRows || 0);
+        totalDuplicates += Number(res.batch?.duplicateRows || 0);
+        totalErrors += Number(res.batch?.errorRows || 0);
+        if (Array.isArray(res.batch?.errorReportJson)) {
+          for (const errItem of res.batch.errorReportJson) {
+            if (combinedErrors.length < 50) {
+              combinedErrors.push({
+                row: errItem.row + i,
+                reason: errItem.reason,
+              });
+            }
+          }
+        }
+      }
+
+      if (lastBatch) {
+        setImportResult({
+          ...lastBatch,
+          totalRows: previewRows.length,
+          insertedRows: totalInserted,
+          duplicateRows: totalDuplicates,
+          errorRows: totalErrors,
+          errorReportJson: combinedErrors,
+        });
+      }
       setPreviewRows([]);
       await loadJobsAndDatasets();
       onDataMutated();
@@ -347,6 +786,7 @@ export const DataAndOcrView: React.FC<{
       setError(err instanceof Error ? err.message : 'Batch import failed.');
     } finally {
       setImporting(false);
+      setImportProgressText('');
     }
   };
 
@@ -354,27 +794,38 @@ export const DataAndOcrView: React.FC<{
     ds: DatasetInfo,
     patch: Partial<DatasetInfo>
   ) => {
-    await apiFetch(`/api/datasets/${ds.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    });
-    await loadJobsAndDatasets();
+    setError('');
+    try {
+      await apiFetch(`/api/datasets/${ds.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      await loadJobsAndDatasets();
+      onDataMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update dataset.');
+    }
   };
 
   const handleBackupDataset = async (ds: DatasetInfo) => {
-    const data = await apiFetch<Record<string, unknown>>(
-      `/api/datasets/${ds.id}/backup`,
-      { method: 'POST' }
-    );
-    const blob = new Blob([JSON.stringify(data, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dataset-${ds.id}-backup-${ds.version}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setError('');
+    try {
+      const data = await apiFetch<Record<string, unknown>>(
+        `/api/datasets/${ds.id}/backup`,
+        { method: 'POST' }
+      );
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `dataset-${ds.id}-backup-${ds.version}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Dataset backup failed.');
+    }
   };
 
   const filteredDrafts = drafts.filter((d) => {
@@ -444,8 +895,18 @@ export const DataAndOcrView: React.FC<{
       </div>
 
       {error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
-          {error}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
+          <span>{error}</span>
+          {pendingRetryBatch && !ocrProgress.running && (
+            <button
+              type="button"
+              onClick={handleRetryPendingBatch}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 cursor-pointer shrink-0"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>{lang === 'bn' ? 'পুনরায় চেষ্টা করুন' : 'Retry Remaining Pages'}</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -546,7 +1007,7 @@ export const DataAndOcrView: React.FC<{
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'উচ্চ নির্ভুলতায় বাংলা যুক্তবর্ণ, ভোটার নং, পিতা-মাতার নাম ও জন্ম তারিখ স্বয়ংক্রিয়ভাবে এক্সট্রাক্ট হবে'
+                      ? 'উচ্চ নির্ভুলতায় বাংলা যুক্তবর্ণ, ভোটার নং, পিতা-মাতার নাম ও জন্ম তারিখ স্বয়ংক্রিয়ভাবে এক্সট্রাক্ট হবে'
                       : 'Extracts Bengali Unicode names, father/mother status, voter numbers, DOB, and address page-by-page'}
                   </p>
                 </div>
@@ -634,7 +1095,7 @@ export const DataAndOcrView: React.FC<{
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5 font-mono-tabular">
                     {activeJob.fileName} · {toDisplayDigits(drafts.length, lang)}{' '}
-                    {lang === 'bn' ? 'টি রেকর্ড এক্সট্রাক্ট হয়েছে' : 'extracted records'}
+                    {lang === 'bn' ? 'টি রেকর্ড এক্সট্রাক্ট হয়েছে' : 'extracted records'}
                   </p>
                 </div>
 
@@ -647,7 +1108,7 @@ export const DataAndOcrView: React.FC<{
                         draftFilter === 'all' ? 'bg-white text-blue-700 shadow-sm dark:bg-slate-900' : ''
                       }`}
                     >
-                      {lang === 'bn' ? 'সব' : 'All'} ({drafts.length})
+                      {lang === 'bn' ? 'সব' : 'All'} ({toDisplayDigits(drafts.length, lang)})
                     </button>
                     <button
                       type="button"
@@ -657,9 +1118,27 @@ export const DataAndOcrView: React.FC<{
                       }`}
                     >
                       {lang === 'bn' ? 'সতর্কতা' : 'Warnings'} (
-                      {drafts.filter((d) => d.hasWarning).length})
+                      {toDisplayDigits(drafts.filter((d) => d.hasWarning).length, lang)})
                     </button>
                   </div>
+
+                  {drafts.some((d) => d.reviewStatus !== 'approved' && d.reviewStatus !== 'committed') && (
+                    <button
+                      type="button"
+                      disabled={verifyingAll}
+                      onClick={handleVerifyAll}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-200 cursor-pointer"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      <span>
+                        {verifyingAll
+                          ? t.common.loading
+                          : lang === 'bn'
+                            ? 'সব যাচাই করুন'
+                            : 'Verify All'}
+                      </span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -690,7 +1169,7 @@ export const DataAndOcrView: React.FC<{
 
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
                 {/* Original Scanned Page Preview */}
-                {Object.keys(pagePreviews).length > 0 && (
+                {(Object.keys(pagePreviews).length > 0 || totalTaskPages > 0) && (
                   <div className="xl:col-span-4 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
                     <div className="flex items-center justify-between mb-2 text-xs">
                       <span className="font-semibold">
@@ -698,22 +1177,29 @@ export const DataAndOcrView: React.FC<{
                       </span>
                       <select
                         value={selectedPagePreview}
-                        onChange={(e) => setSelectedPagePreview(Number(e.target.value))}
+                        onChange={(e) => handleSelectPagePreview(Number(e.target.value))}
                         className="rounded-lg border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-800"
                       >
-                        {Object.keys(pagePreviews).map((p) => (
+                        {(totalTaskPages > 0
+                          ? Array.from({ length: totalTaskPages }, (_, i) => i + 1)
+                          : Object.keys(pagePreviews).map(Number).sort((a, b) => a - b)
+                        ).map((p) => (
                           <option key={p} value={p}>
-                            {t.search.page} {p}
+                            {t.search.page} {toDisplayDigits(p, lang)}
                           </option>
                         ))}
                       </select>
                     </div>
-                    {pagePreviews[selectedPagePreview] && (
+                    {pagePreviews[selectedPagePreview] ? (
                       <img
                         src={pagePreviews[selectedPagePreview]}
                         alt={`Scanned page ${selectedPagePreview}`}
                         className="w-full rounded-lg border border-slate-200 object-contain max-h-[540px]"
                       />
+                    ) : (
+                      <div className="flex h-48 items-center justify-center rounded-lg border border-dashed border-slate-300 text-xs text-slate-500 dark:border-slate-700">
+                        {lang === 'bn' ? 'পৃষ্ঠার ছবি লোড হচ্ছে...' : 'Loading page preview...'}
+                      </div>
                     )}
                   </div>
                 )}
@@ -721,7 +1207,7 @@ export const DataAndOcrView: React.FC<{
                 {/* Editable Verification List */}
                 <div
                   className={`${
-                    Object.keys(pagePreviews).length > 0
+                    Object.keys(pagePreviews).length > 0 || totalTaskPages > 0
                       ? 'xl:col-span-8'
                       : 'xl:col-span-12'
                   } space-y-3 max-h-[600px] overflow-y-auto pr-1`}
@@ -756,6 +1242,16 @@ export const DataAndOcrView: React.FC<{
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <input
                           type="text"
+                          defaultValue={d.serialNo || ''}
+                          onBlur={(e) =>
+                            e.target.value !== (d.serialNo || '') &&
+                            handleUpdateDraft(d, { serialNo: e.target.value })
+                          }
+                          placeholder={t.search.serialNo}
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono-tabular dark:border-slate-700 dark:bg-slate-800"
+                        />
+                        <input
+                          type="text"
                           defaultValue={d.voterNameBn}
                           onBlur={(e) =>
                             e.target.value !== d.voterNameBn &&
@@ -763,6 +1259,16 @@ export const DataAndOcrView: React.FC<{
                           }
                           placeholder={t.search.voterName}
                           className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-semibold dark:border-slate-700 dark:bg-slate-800"
+                        />
+                        <input
+                          type="text"
+                          defaultValue={d.voterNameEn || ''}
+                          onBlur={(e) =>
+                            e.target.value !== (d.voterNameEn || '') &&
+                            handleUpdateDraft(d, { voterNameEn: e.target.value })
+                          }
+                          placeholder={lang === 'bn' ? 'নাম (ইংরেজি)' : 'Name (English)'}
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
                         />
                         <input
                           type="text"
@@ -786,6 +1292,16 @@ export const DataAndOcrView: React.FC<{
                         />
                         <input
                           type="text"
+                          defaultValue={d.occupation || ''}
+                          onBlur={(e) =>
+                            e.target.value !== (d.occupation || '') &&
+                            handleUpdateDraft(d, { occupation: e.target.value })
+                          }
+                          placeholder={t.detail.occupation}
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
+                        />
+                        <input
+                          type="text"
                           defaultValue={d.fatherName || ''}
                           onBlur={(e) =>
                             e.target.value !== (d.fatherName || '') &&
@@ -804,6 +1320,49 @@ export const DataAndOcrView: React.FC<{
                           placeholder={t.detail.motherName}
                           className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
                         />
+                        <select
+                          value={d.parentsStatus || 'both_alive'}
+                          onChange={(e) =>
+                            handleUpdateDraft(d, { parentsStatus: e.target.value })
+                          }
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
+                        >
+                          <option value="both_alive">{t.search.bothAlive}</option>
+                          <option value="father_deceased">{t.search.fatherDeceased}</option>
+                          <option value="mother_deceased">{t.search.motherDeceased}</option>
+                          <option value="both_deceased">{t.search.bothDeceased}</option>
+                        </select>
+                        <select
+                          value={d.gender || 'male'}
+                          onChange={(e) =>
+                            handleUpdateDraft(d, { gender: e.target.value })
+                          }
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
+                        >
+                          <option value="male">{t.search.male}</option>
+                          <option value="female">{t.search.female}</option>
+                          <option value="other">{t.search.other}</option>
+                        </select>
+                        <input
+                          type="text"
+                          defaultValue={d.area || ''}
+                          onBlur={(e) =>
+                            e.target.value !== (d.area || '') &&
+                            handleUpdateDraft(d, { area: e.target.value })
+                          }
+                          placeholder={t.search.selectArea}
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
+                        />
+                        <input
+                          type="text"
+                          defaultValue={d.wardNo || ''}
+                          onBlur={(e) =>
+                            e.target.value !== (d.wardNo || '') &&
+                            handleUpdateDraft(d, { wardNo: e.target.value })
+                          }
+                          placeholder={t.search.ward}
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono-tabular dark:border-slate-700 dark:bg-slate-800"
+                        />
                         <input
                           type="text"
                           defaultValue={d.houseAddress || ''}
@@ -812,7 +1371,7 @@ export const DataAndOcrView: React.FC<{
                             handleUpdateDraft(d, { houseAddress: e.target.value })
                           }
                           placeholder={t.detail.address}
-                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
+                          className="sm:col-span-3 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
                         />
                       </div>
 
@@ -872,7 +1431,7 @@ export const DataAndOcrView: React.FC<{
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="text-xs font-semibold">
                   {importFileName} · {toDisplayDigits(previewRows.length, lang)}{' '}
-                  {lang === 'bn' ? 'টি সারি পাওয়া গেছে' : 'rows parsed'}
+                  {lang === 'bn' ? 'টি সারি পাওয়া গেছে' : 'rows parsed'}
                 </div>
                 <div className="flex items-center gap-2">
                   <input
@@ -889,7 +1448,7 @@ export const DataAndOcrView: React.FC<{
                     className="rounded-xl bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
                   >
                     {importing
-                      ? t.common.loading
+                      ? importProgressText || t.common.loading
                       : lang === 'bn'
                         ? 'ইমপোর্ট শুরু করুন'
                         : 'Confirm & Import'}
@@ -976,7 +1535,7 @@ export const DataAndOcrView: React.FC<{
                   </p>
                   <p className="text-xs text-slate-500 mt-0.5 font-mono-tabular">
                     {ds.district} · {ds.upazila} · {ds.unionMunicipality} ·{' '}
-                    {lang === 'bn' ? 'ওয়ার্ড' : 'Ward'} {ds.wardNo} ·{' '}
+                    {lang === 'bn' ? 'ওয়ার্ড' : 'Ward'} {ds.wardNo} ·{' '}
                     {toDisplayDigits(ds.recordCount, lang)} {lang === 'bn' ? 'রেকর্ড' : 'records'} ·{' '}
                     {ds.version}
                   </p>
@@ -1017,10 +1576,10 @@ export const DataAndOcrView: React.FC<{
                   >
                     {ds.isActive
                       ? lang === 'bn'
-                        ? 'সক্রিয়'
+                        ? 'সক্রিয়'
                         : 'Active'
                       : lang === 'bn'
-                        ? 'নিষ্ক্রিয়'
+                        ? 'নিষ্ক্রিয়'
                         : 'Inactive'}
                   </button>
 

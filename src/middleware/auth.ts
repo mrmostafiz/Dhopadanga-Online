@@ -43,10 +43,14 @@ export async function resolveOrProvisionFirebaseUser(
 
   if (existing[0]) {
     const u = existing[0];
-    await db
-      .update(users)
-      .set({ lastLoginAt: new Date(), updatedAt: new Date() })
-      .where(eq(users.id, u.id));
+    const shouldRefreshLogin =
+      !u.lastLoginAt || Date.now() - u.lastLoginAt.getTime() > 15 * 60_000;
+    if (shouldRefreshLogin) {
+      await db
+        .update(users)
+        .set({ lastLoginAt: new Date(), updatedAt: new Date() })
+        .where(eq(users.id, u.id));
+    }
     return {
       id: u.id,
       uid: u.uid,
@@ -125,6 +129,8 @@ export const requireAuth = async (
 
   try {
     let authUser: AuthenticatedUser | null = null;
+    const deviceId = String(req.headers['x-device-id'] || '').trim();
+    let deviceRevoked = false;
 
     if (token.startsWith('vlps.')) {
       const payload = verifySessionToken(token);
@@ -132,16 +138,27 @@ export const requireAuth = async (
         res.status(401).json({ error: 'Session expired or invalid.' });
         return;
       }
-      const rows = await db
-        .select()
-        .from(users)
-        .where(eq(users.id, payload.userId))
-        .limit(1);
+      const [rows, deviceRows] = await Promise.all([
+        db.select().from(users).where(eq(users.id, payload.userId)).limit(1),
+        deviceId
+          ? db
+              .select({ isRevoked: deviceSessions.isRevoked })
+              .from(deviceSessions)
+              .where(
+                and(
+                  eq(deviceSessions.userId, payload.userId),
+                  eq(deviceSessions.deviceId, deviceId)
+                )
+              )
+              .limit(1)
+          : Promise.resolve([]),
+      ]);
       const u = rows[0];
       if (!u) {
         res.status(401).json({ error: 'User account not found.' });
         return;
       }
+      deviceRevoked = Boolean(deviceRows[0]?.isRevoked);
       authUser = {
         id: u.id,
         uid: u.uid,
@@ -159,6 +176,19 @@ export const requireAuth = async (
         decoded.email ?? `${decoded.uid}@users.local`,
         typeof decoded.name === 'string' ? decoded.name : undefined
       );
+      if (deviceId) {
+        const existingDevice = await db
+          .select({ isRevoked: deviceSessions.isRevoked })
+          .from(deviceSessions)
+          .where(
+            and(
+              eq(deviceSessions.userId, authUser.id),
+              eq(deviceSessions.deviceId, deviceId)
+            )
+          )
+          .limit(1);
+        deviceRevoked = Boolean(existingDevice[0]?.isRevoked);
+      }
     }
 
     if (!authUser.isActive) {
@@ -166,20 +196,8 @@ export const requireAuth = async (
       return;
     }
 
-    const deviceId = String(req.headers['x-device-id'] || '').trim();
     if (deviceId) {
-      const existingDevice = await db
-        .select()
-        .from(deviceSessions)
-        .where(
-          and(
-            eq(deviceSessions.userId, authUser.id),
-            eq(deviceSessions.deviceId, deviceId)
-          )
-        )
-        .limit(1);
-
-      if (existingDevice[0]?.isRevoked) {
+      if (deviceRevoked) {
         res.status(403).json({
           error: 'Device access has been revoked by an administrator.',
           code: 'DEVICE_REVOKED',

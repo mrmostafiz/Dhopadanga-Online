@@ -32,15 +32,20 @@ import {
   type UserPermissions,
 } from './src/db/schema.ts';
 import { ensureInitialSampleDataset } from './src/db/seed.ts';
-import { extractBengaliVotersFromImage } from './src/lib/gemini-ocr.ts';
+import { extractBengaliVotersFromImage, GeminiOcrError } from './src/lib/gemini-ocr.ts';
 import {
   buildSearchText,
+  computeAgeFromDob,
+  escapeLikePattern,
   hashPassword,
   maskSearchFilters,
+  normalizeBengaliText,
   normalizeDigitsToEn,
+  normalizeDobFormat,
   parseSerialNumber,
   sanitizeVoterForUser,
   signSessionToken,
+  toBanglaDigits,
   verifyPassword,
 } from './src/lib/security.ts';
 import {
@@ -56,7 +61,7 @@ const app = express();
 const PORT = Number(process.env['PORT'] || 3000);
 
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '16mb' }));
+app.use(express.json({ limit: '64mb' }));
 
 function getClientIp(req: Request): string {
   return (
@@ -577,84 +582,82 @@ app.get('/api/dashboard/summary', requireAuth, async (req: AuthRequest, res) => 
     await ensureInitialSampleDataset();
     const user = req.authUser!;
 
-    const [{ totalRecords }] = await db
-      .select({ totalRecords: count() })
-      .from(voters);
-
-    const [{ totalDatasets }] = await db
-      .select({ totalDatasets: count() })
-      .from(datasets);
-
-    const areaRows = await db
-      .selectDistinct({ area: voters.area })
-      .from(voters);
-
-    const wardRows = await db
-      .selectDistinct({
-        wardNo: voters.wardNo,
-        unionMunicipality: voters.unionMunicipality,
-      })
-      .from(voters);
-
-    const genderCounts = await db
-      .select({
-        gender: voters.gender,
-        count: count(),
-      })
-      .from(voters)
-      .groupBy(voters.gender);
-
-    const wardBreakdown = await db
-      .select({
-        area: voters.area,
-        wardNo: voters.wardNo,
-        count: count(),
-      })
-      .from(voters)
-      .groupBy(voters.area, voters.wardNo)
-      .limit(8);
-
-    const recentSearches = await db
-      .select()
-      .from(searchHistory)
-      .where(eq(searchHistory.userId, user.id))
-      .orderBy(desc(searchHistory.createdAt))
-      .limit(5);
-
-    const recentImports = await db
-      .select()
-      .from(importBatches)
-      .orderBy(desc(importBatches.createdAt))
-      .limit(4);
-
-    const [{ pendingOcr }] = await db
-      .select({ pendingOcr: count() })
-      .from(ocrDraftRecords)
-      .where(eq(ocrDraftRecords.reviewStatus, 'pending'));
-
-    const approvedDatasets = await db
-      .select()
-      .from(datasets)
-      .where(and(eq(datasets.isActive, true), eq(datasets.offlineAllowed, true)));
-
-    const deviceRow = req.deviceId
-      ? await db
-          .select()
-          .from(deviceSessions)
-          .where(
-            and(
-              eq(deviceSessions.userId, user.id),
-              eq(deviceSessions.deviceId, req.deviceId)
+    const [
+      [{ totalRecords }],
+      [{ totalDatasets }],
+      areaRows,
+      wardRows,
+      genderCounts,
+      wardBreakdown,
+      recentSearches,
+      recentImports,
+      [{ pendingOcr }],
+      approvedDatasets,
+      deviceRow,
+      recentVoterRows,
+    ] = await Promise.all([
+      db.select({ totalRecords: count() }).from(voters),
+      db.select({ totalDatasets: count() }).from(datasets),
+      db.selectDistinct({ area: voters.area }).from(voters),
+      db
+        .selectDistinct({
+          wardNo: voters.wardNo,
+          unionMunicipality: voters.unionMunicipality,
+        })
+        .from(voters),
+      db
+        .select({
+          gender: voters.gender,
+          count: count(),
+        })
+        .from(voters)
+        .groupBy(voters.gender),
+      db
+        .select({
+          area: voters.area,
+          wardNo: voters.wardNo,
+          count: count(),
+        })
+        .from(voters)
+        .groupBy(voters.area, voters.wardNo)
+        .limit(8),
+      db
+        .select()
+        .from(searchHistory)
+        .where(eq(searchHistory.userId, user.id))
+        .orderBy(desc(searchHistory.createdAt))
+        .limit(5),
+      db
+        .select()
+        .from(importBatches)
+        .orderBy(desc(importBatches.createdAt))
+        .limit(4),
+      db
+        .select({ pendingOcr: count() })
+        .from(ocrDraftRecords)
+        .where(eq(ocrDraftRecords.reviewStatus, 'pending')),
+      db
+        .select()
+        .from(datasets)
+        .where(and(eq(datasets.isActive, true), eq(datasets.offlineAllowed, true))),
+      req.deviceId
+        ? db
+            .select()
+            .from(deviceSessions)
+            .where(
+              and(
+                eq(deviceSessions.userId, user.id),
+                eq(deviceSessions.deviceId, req.deviceId)
+              )
             )
-          )
-          .limit(1)
-      : [];
-
-    const recentVoterRows = await db
-      .select()
-      .from(voters)
-      .orderBy(desc(voters.updatedAt))
-      .limit(5);
+            .limit(1)
+        : Promise.resolve([]),
+      db
+        .select()
+        .from(voters)
+        .orderBy(desc(voters.updatedAt))
+        .limit(5),
+    ]);
 
     res.json({
       totalRecords: Number(totalRecords),
@@ -692,40 +695,40 @@ app.get('/api/voters/filters', requireAuth, async (req: AuthRequest, res) => {
     const user = req.authUser!;
     const allowedDistricts = user.permissions.allowedDistricts ?? [];
 
-    const datasetRows = await db
-      .select()
-      .from(datasets)
-      .where(eq(datasets.isActive, true))
-      .orderBy(desc(datasets.createdAt));
-
     const whereClause =
       allowedDistricts.length > 0
         ? inArray(voters.district, allowedDistricts)
         : undefined;
 
-    const distinctMeta = await db
-      .selectDistinct({
-        district: voters.district,
-        upazila: voters.upazila,
-        unionMunicipality: voters.unionMunicipality,
-        wardNo: voters.wardNo,
-        area: voters.area,
-      })
-      .from(voters)
-      .where(whereClause);
+    const [datasetRows, distinctMeta] = await Promise.all([
+      db
+        .select()
+        .from(datasets)
+        .where(eq(datasets.isActive, true))
+        .orderBy(desc(datasets.createdAt)),
+      db
+        .selectDistinct({
+          district: voters.district,
+          upazila: voters.upazila,
+          unionMunicipality: voters.unionMunicipality,
+          wardNo: voters.wardNo,
+          area: voters.area,
+        })
+        .from(voters)
+        .where(whereClause),
+    ]);
 
-    const districts = Array.from(new Set(distinctMeta.map((m) => m.district))).filter(Boolean);
-    const upazilas = Array.from(new Set(distinctMeta.map((m) => m.upazila))).filter(Boolean);
-    const unions = Array.from(new Set(distinctMeta.map((m) => m.unionMunicipality))).filter(Boolean);
-    const wards = Array.from(new Set(distinctMeta.map((m) => m.wardNo))).filter(Boolean);
-    const areas = Array.from(new Set(distinctMeta.map((m) => m.area))).filter(Boolean);
+    const sortUnique = (vals: Array<string | null | undefined>) =>
+      Array.from(new Set(vals.map((v) => (v || '').trim()).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b, 'bn')
+      );
 
     res.json({
-      districts,
-      upazilas,
-      unions,
-      wards,
-      areas,
+      districts: sortUnique(distinctMeta.map((m) => m.district)),
+      upazilas: sortUnique(distinctMeta.map((m) => m.upazila)),
+      unions: sortUnique(distinctMeta.map((m) => m.unionMunicipality)),
+      wards: sortUnique(distinctMeta.map((m) => m.wardNo)),
+      areas: sortUnique(distinctMeta.map((m) => m.area)),
       datasets: datasetRows,
     });
   } catch (error) {
@@ -737,19 +740,19 @@ app.get('/api/voters/filters', requireAuth, async (req: AuthRequest, res) => {
 app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const q = String(req.query['q'] || '').trim();
-    const voterName = String(req.query['voterName'] || '').trim();
+    const q = normalizeBengaliText(String(req.query['q'] || ''));
+    const voterName = normalizeBengaliText(String(req.query['voterName'] || ''));
     const voterNo = String(req.query['voterNo'] || '').trim();
     const serialNo = String(req.query['serialNo'] || '').trim();
-    const area = String(req.query['area'] || '').trim();
-    const wardNo = String(req.query['wardNo'] || '').trim();
-    const unionMunicipality = String(req.query['unionMunicipality'] || '').trim();
-    const upazila = String(req.query['upazila'] || '').trim();
-    const district = String(req.query['district'] || '').trim();
+    const area = normalizeBengaliText(String(req.query['area'] || ''));
+    const wardNo = normalizeBengaliText(String(req.query['wardNo'] || ''));
+    const unionMunicipality = normalizeBengaliText(String(req.query['unionMunicipality'] || ''));
+    const upazila = normalizeBengaliText(String(req.query['upazila'] || ''));
+    const district = normalizeBengaliText(String(req.query['district'] || ''));
     const gender = String(req.query['gender'] || '').trim();
-    const houseAddress = String(req.query['houseAddress'] || '').trim();
-    const fatherName = String(req.query['fatherName'] || '').trim();
-    const motherName = String(req.query['motherName'] || '').trim();
+    const houseAddress = normalizeBengaliText(String(req.query['houseAddress'] || ''));
+    const fatherName = normalizeBengaliText(String(req.query['fatherName'] || ''));
+    const motherName = normalizeBengaliText(String(req.query['motherName'] || ''));
     const dateOfBirth = String(req.query['dateOfBirth'] || '').trim();
     const parentsStatus = String(req.query['parentsStatus'] || '').trim();
     const datasetId = Number(req.query['datasetId'] || 0);
@@ -773,12 +776,13 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
       user.role === 'admin' || Boolean(user.permissions.canViewSensitive);
 
     if (q) {
-      const normalizedQ = normalizeDigitsToEn(q).toLowerCase();
+      const normalizedQ = escapeLikePattern(normalizeDigitsToEn(q).toLowerCase());
+      const escapedRawQ = escapeLikePattern(q);
       conditions.push(
         or(
           ilike(voters.searchText, `%${normalizedQ}%`),
-          ilike(voters.voterNameBn, `%${q}%`),
-          ilike(voters.voterNameEn, `%${q}%`)
+          ilike(voters.voterNameBn, `%${escapedRawQ}%`),
+          ilike(voters.voterNameEn, `%${escapedRawQ}%`)
         )!
       );
     }
@@ -788,11 +792,32 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
       if (matchMode === 'exact') {
         conditions.push(eq(col, val));
       } else {
-        conditions.push(ilike(col, `%${val}%`));
+        conditions.push(ilike(col, `%${escapeLikePattern(val)}%`));
+      }
+    };
+
+    const addDigitAgnosticFilter = (col: AnyPgColumn, val: string) => {
+      if (!val) return;
+      const enVal = normalizeDigitsToEn(val);
+      const bnVal = toBanglaDigits(enVal);
+      if (enVal === bnVal) {
+        addTextFilter(col, val);
+        return;
+      }
+      if (matchMode === 'exact') {
+        conditions.push(or(eq(col, enVal), eq(col, bnVal))!);
+      } else {
+        conditions.push(
+          or(
+            ilike(col, `%${escapeLikePattern(enVal)}%`),
+            ilike(col, `%${escapeLikePattern(bnVal)}%`)
+          )!
+        );
       }
     };
 
     if (voterName) {
+      const escapedName = escapeLikePattern(voterName);
       if (matchMode === 'exact') {
         conditions.push(
           or(eq(voters.voterNameBn, voterName), eq(voters.voterNameEn, voterName))!
@@ -800,8 +825,8 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
       } else {
         conditions.push(
           or(
-            ilike(voters.voterNameBn, `%${voterName}%`),
-            ilike(voters.voterNameEn, `%${voterName}%`)
+            ilike(voters.voterNameBn, `%${escapedName}%`),
+            ilike(voters.voterNameEn, `%${escapedName}%`)
           )!
         );
       }
@@ -819,18 +844,21 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
       if (matchMode === 'exact') {
         conditions.push(eq(voters.voterNo, normVoter));
       } else {
-        conditions.push(ilike(voters.voterNo, `%${normVoter}%`));
+        conditions.push(ilike(voters.voterNo, `%${escapeLikePattern(normVoter)}%`));
       }
     }
 
     if (serialNo) {
       const parsedSerial = parseSerialNumber(serialNo);
+      const enSerial = normalizeDigitsToEn(serialNo);
+      const bnSerial = toBanglaDigits(enSerial);
       if (matchMode === 'exact' && parsedSerial > 0) {
         conditions.push(eq(voters.serialNum, parsedSerial));
       } else {
         conditions.push(
           or(
-            ilike(voters.serialNo, `%${serialNo}%`),
+            ilike(voters.serialNo, `%${escapeLikePattern(enSerial)}%`),
+            ilike(voters.serialNo, `%${escapeLikePattern(bnSerial)}%`),
             parsedSerial > 0 ? eq(voters.serialNum, parsedSerial) : sql`false`
           )!
         );
@@ -838,7 +866,7 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
     }
 
     if (area && area !== 'all') addTextFilter(voters.area, area);
-    if (wardNo && wardNo !== 'all') addTextFilter(voters.wardNo, wardNo);
+    if (wardNo && wardNo !== 'all') addDigitAgnosticFilter(voters.wardNo, wardNo);
     if (unionMunicipality && unionMunicipality !== 'all') {
       addTextFilter(voters.unionMunicipality, unionMunicipality);
     }
@@ -858,27 +886,28 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
       if (fatherName) addTextFilter(voters.fatherName, fatherName);
       if (motherName) addTextFilter(voters.motherName, motherName);
       if (dateOfBirth) {
-        const normDob = normalizeDigitsToEn(dateOfBirth);
-        addTextFilter(voters.dateOfBirth, normDob);
+        addDigitAgnosticFilter(voters.dateOfBirth, dateOfBirth);
       }
     }
 
     const whereExpr = conditions.length > 0 ? and(...conditions) : undefined;
 
-    const [{ total }] = await db
-      .select({ total: count() })
-      .from(voters)
-      .where(whereExpr);
+    const [totalRes, grandTotalRes, rows] = await Promise.all([
+      db.select({ total: count() }).from(voters).where(whereExpr),
+      whereExpr
+        ? db.select({ grandTotal: count() }).from(voters)
+        : Promise.resolve(null),
+      db
+        .select()
+        .from(voters)
+        .where(whereExpr)
+        .orderBy(voters.serialNum, voters.id)
+        .limit(limit)
+        .offset(offset),
+    ]);
 
-    const [{ grandTotal }] = await db.select({ grandTotal: count() }).from(voters);
-
-    const rows = await db
-      .select()
-      .from(voters)
-      .where(whereExpr)
-      .orderBy(voters.serialNum, voters.id)
-      .limit(limit)
-      .offset(offset);
+    const total = Number(totalRes[0]?.total ?? 0);
+    const grandTotal = grandTotalRes ? Number(grandTotalRes[0]?.grandTotal ?? 0) : total;
 
     if (saveHistory) {
       const { querySummary, maskedFilters } = maskSearchFilters({
@@ -903,17 +932,17 @@ app.get('/api/voters/search', requireAuth, searchLimiter, async (req: AuthReques
         userId: user.id,
         querySummary,
         filtersJson: maskedFilters,
-        resultCount: Number(total),
+        resultCount: total,
       });
     }
 
     res.json({
       records: rows.map((r) => sanitizeVoterForUser(r, user.role, user.permissions)),
-      total: Number(total),
-      grandTotal: Number(grandTotal),
+      total,
+      grandTotal,
       page,
       limit,
-      totalPages: Math.max(1, Math.ceil(Number(total) / limit)),
+      totalPages: Math.max(1, Math.ceil(total / limit)),
     });
   } catch (error) {
     console.error('Voter search error:', error);
@@ -964,7 +993,7 @@ app.get('/api/voters/:id', requireAuth, async (req: AuthRequest, res) => {
 app.patch('/api/voters/:id', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
-    if (!Number.isFinite(id)) {
+    if (!Number.isFinite(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid record ID.' });
       return;
     }
@@ -976,22 +1005,27 @@ app.patch('/api/voters/:id', requireAuth, requirePermission('canImportOcr'), asy
     }
 
     const body = req.body ?? {};
-    const nextSerialNo = String(body.serialNo ?? existing[0].serialNo);
-    const nextVoterNo = normalizeDigitsToEn(String(body.voterNo ?? existing[0].voterNo));
-    const nextNameBn = String(body.voterNameBn ?? existing[0].voterNameBn).trim();
+    const nextSerialNo = normalizeBengaliText(String(body.serialNo ?? existing[0].serialNo));
+    const nextVoterNo = normalizeDigitsToEn(String(body.voterNo ?? existing[0].voterNo)).replace(/\s+/g, '');
+    const nextNameBn = normalizeBengaliText(String(body.voterNameBn ?? existing[0].voterNameBn));
+    if (!nextNameBn || !nextVoterNo) {
+      res.status(400).json({ error: 'Voter name and voter number cannot be empty.' });
+      return;
+    }
     const nextNameEn = body.voterNameEn !== undefined ? String(body.voterNameEn).trim() : existing[0].voterNameEn;
-    const nextFather = body.fatherName !== undefined ? String(body.fatherName).trim() : existing[0].fatherName;
-    const nextMother = body.motherName !== undefined ? String(body.motherName).trim() : existing[0].motherName;
+    const nextFather = body.fatherName !== undefined ? normalizeBengaliText(String(body.fatherName)) : existing[0].fatherName;
+    const nextMother = body.motherName !== undefined ? normalizeBengaliText(String(body.motherName)) : existing[0].motherName;
     const nextParentsStatus = String(body.parentsStatus ?? existing[0].parentsStatus);
-    const nextDob = body.dateOfBirth !== undefined ? String(body.dateOfBirth).trim() : existing[0].dateOfBirth;
+    const nextDob = body.dateOfBirth !== undefined ? normalizeDobFormat(String(body.dateOfBirth)) : existing[0].dateOfBirth;
+    const nextAge = nextDob ? (computeAgeFromDob(nextDob) ?? existing[0].age) : existing[0].age;
     const nextGender = String(body.gender ?? existing[0].gender);
-    const nextOccupation = body.occupation !== undefined ? String(body.occupation).trim() : existing[0].occupation;
-    const nextAddress = body.houseAddress !== undefined ? String(body.houseAddress).trim() : existing[0].houseAddress;
-    const nextArea = String(body.area ?? existing[0].area).trim();
-    const nextWard = String(body.wardNo ?? existing[0].wardNo).trim();
-    const nextUnion = String(body.unionMunicipality ?? existing[0].unionMunicipality).trim();
-    const nextUpazila = String(body.upazila ?? existing[0].upazila).trim();
-    const nextDistrict = String(body.district ?? existing[0].district).trim();
+    const nextOccupation = body.occupation !== undefined ? normalizeBengaliText(String(body.occupation)) : existing[0].occupation;
+    const nextAddress = body.houseAddress !== undefined ? normalizeBengaliText(String(body.houseAddress)) : existing[0].houseAddress;
+    const nextArea = normalizeBengaliText(String(body.area ?? existing[0].area));
+    const nextWard = normalizeBengaliText(String(body.wardNo ?? existing[0].wardNo));
+    const nextUnion = normalizeBengaliText(String(body.unionMunicipality ?? existing[0].unionMunicipality));
+    const nextUpazila = normalizeBengaliText(String(body.upazila ?? existing[0].upazila));
+    const nextDistrict = normalizeBengaliText(String(body.district ?? existing[0].district));
     const nextStatus = String(body.verificationStatus ?? 'corrected');
 
     const [updated] = await db
@@ -1006,6 +1040,7 @@ app.patch('/api/voters/:id', requireAuth, requirePermission('canImportOcr'), asy
         motherName: nextMother,
         parentsStatus: nextParentsStatus,
         dateOfBirth: nextDob,
+        age: nextAge,
         gender: nextGender,
         occupation: nextOccupation,
         houseAddress: nextAddress,
@@ -1230,16 +1265,12 @@ app.post('/api/ocr/jobs/:jobId/extract-page', requireAuth, requirePermission('ca
           .returning()
       : [];
 
-    const nextProcessed = Math.min(job.totalPages, job.processedPages + 1);
-    const nextExtracted = job.extractedCount + insertedDrafts.length;
-    const nextStatus = nextProcessed >= job.totalPages ? 'needs_review' : 'processing';
-
     const [updatedJob] = await db
       .update(ocrJobs)
       .set({
-        processedPages: nextProcessed,
-        extractedCount: nextExtracted,
-        status: nextStatus,
+        processedPages: sql`LEAST(${ocrJobs.totalPages}, ${ocrJobs.processedPages} + 1)`,
+        extractedCount: sql`${ocrJobs.extractedCount} + ${insertedDrafts.length}`,
+        status: sql`CASE WHEN ${ocrJobs.processedPages} + 1 >= ${ocrJobs.totalPages} THEN 'needs_review' ELSE 'processing' END`,
         updatedAt: new Date(),
       })
       .where(eq(ocrJobs.id, jobId))
@@ -1261,6 +1292,18 @@ app.post('/api/ocr/jobs/:jobId/extract-page', requireAuth, requirePermission('ca
       drafts: insertedDrafts,
     });
   } catch (error) {
+    if (error instanceof GeminiOcrError) {
+      if (error.retryable) {
+        console.warn(`OCR page extraction transient (${error.statusCode}): ${error.message}`);
+      } else {
+        console.error('OCR page extraction error:', error);
+      }
+      res.status(error.statusCode).json({
+        error: error.message,
+        retryable: error.retryable,
+      });
+      return;
+    }
     console.error('OCR page extraction error:', error);
     const message = error instanceof Error ? error.message : 'OCR extraction failed.';
     res.status(500).json({ error: message });
@@ -1270,6 +1313,10 @@ app.post('/api/ocr/jobs/:jobId/extract-page', requireAuth, requirePermission('ca
 app.get('/api/ocr/jobs/:jobId/drafts', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
   try {
     const jobId = Number(req.params['jobId']);
+    if (!Number.isFinite(jobId) || jobId <= 0) {
+      res.status(400).json({ error: 'Invalid OCR job ID.' });
+      return;
+    }
     const [job] = await db.select().from(ocrJobs).where(eq(ocrJobs.id, jobId)).limit(1);
     if (!job) {
       res.status(404).json({ error: 'OCR job not found.' });
@@ -1292,6 +1339,10 @@ app.get('/api/ocr/jobs/:jobId/drafts', requireAuth, requirePermission('canImport
 app.patch('/api/ocr/drafts/:draftId', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
   try {
     const draftId = Number(req.params['draftId']);
+    if (!Number.isFinite(draftId) || draftId <= 0) {
+      res.status(400).json({ error: 'Invalid draft ID.' });
+      return;
+    }
     const body = req.body ?? {};
 
     const cleanVoterNo = body.voterNo !== undefined
@@ -1301,22 +1352,22 @@ app.patch('/api/ocr/drafts/:draftId', requireAuth, requirePermission('canImportO
     const [updated] = await db
       .update(ocrDraftRecords)
       .set({
-        ...(body.serialNo !== undefined ? { serialNo: String(body.serialNo) } : {}),
+        ...(body.serialNo !== undefined ? { serialNo: normalizeBengaliText(String(body.serialNo)) } : {}),
         ...(cleanVoterNo !== undefined ? { voterNo: cleanVoterNo } : {}),
-        ...(body.voterNameBn !== undefined ? { voterNameBn: String(body.voterNameBn) } : {}),
-        ...(body.voterNameEn !== undefined ? { voterNameEn: String(body.voterNameEn) } : {}),
-        ...(body.fatherName !== undefined ? { fatherName: String(body.fatherName) } : {}),
-        ...(body.motherName !== undefined ? { motherName: String(body.motherName) } : {}),
+        ...(body.voterNameBn !== undefined ? { voterNameBn: normalizeBengaliText(String(body.voterNameBn)) } : {}),
+        ...(body.voterNameEn !== undefined ? { voterNameEn: String(body.voterNameEn).trim() } : {}),
+        ...(body.fatherName !== undefined ? { fatherName: normalizeBengaliText(String(body.fatherName)) } : {}),
+        ...(body.motherName !== undefined ? { motherName: normalizeBengaliText(String(body.motherName)) } : {}),
         ...(body.parentsStatus !== undefined ? { parentsStatus: String(body.parentsStatus) } : {}),
-        ...(body.dateOfBirth !== undefined ? { dateOfBirth: String(body.dateOfBirth) } : {}),
+        ...(body.dateOfBirth !== undefined ? { dateOfBirth: normalizeDobFormat(String(body.dateOfBirth)) } : {}),
         ...(body.gender !== undefined ? { gender: String(body.gender) } : {}),
-        ...(body.occupation !== undefined ? { occupation: String(body.occupation) } : {}),
-        ...(body.houseAddress !== undefined ? { houseAddress: String(body.houseAddress) } : {}),
-        ...(body.area !== undefined ? { area: String(body.area) } : {}),
-        ...(body.wardNo !== undefined ? { wardNo: String(body.wardNo) } : {}),
-        ...(body.unionMunicipality !== undefined ? { unionMunicipality: String(body.unionMunicipality) } : {}),
-        ...(body.upazila !== undefined ? { upazila: String(body.upazila) } : {}),
-        ...(body.district !== undefined ? { district: String(body.district) } : {}),
+        ...(body.occupation !== undefined ? { occupation: normalizeBengaliText(String(body.occupation)) } : {}),
+        ...(body.houseAddress !== undefined ? { houseAddress: normalizeBengaliText(String(body.houseAddress)) } : {}),
+        ...(body.area !== undefined ? { area: normalizeBengaliText(String(body.area)) } : {}),
+        ...(body.wardNo !== undefined ? { wardNo: normalizeBengaliText(String(body.wardNo)) } : {}),
+        ...(body.unionMunicipality !== undefined ? { unionMunicipality: normalizeBengaliText(String(body.unionMunicipality)) } : {}),
+        ...(body.upazila !== undefined ? { upazila: normalizeBengaliText(String(body.upazila)) } : {}),
+        ...(body.district !== undefined ? { district: normalizeBengaliText(String(body.district)) } : {}),
         ...(body.reviewStatus !== undefined ? { reviewStatus: String(body.reviewStatus) } : { reviewStatus: 'corrected' }),
         hasWarning: Boolean(body.hasWarning ?? false),
         warningReason: body.hasWarning ? String(body.warningReason || '') : null,
@@ -1336,9 +1387,42 @@ app.patch('/api/ocr/drafts/:draftId', requireAuth, requirePermission('canImportO
   }
 });
 
+app.post('/api/ocr/jobs/:jobId/verify-all', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
+  try {
+    const jobId = Number(req.params['jobId']);
+    if (!Number.isFinite(jobId) || jobId <= 0) {
+      res.status(400).json({ error: 'Invalid OCR job ID.' });
+      return;
+    }
+    const updated = await db
+      .update(ocrDraftRecords)
+      .set({
+        reviewStatus: 'approved',
+        hasWarning: false,
+        warningReason: null,
+      })
+      .where(
+        and(
+          eq(ocrDraftRecords.jobId, jobId),
+          inArray(ocrDraftRecords.reviewStatus, ['pending', 'corrected'])
+        )
+      )
+      .returning({ id: ocrDraftRecords.id });
+
+    res.json({ verifiedCount: updated.length });
+  } catch (error) {
+    console.error('Verify all drafts failed:', error);
+    res.status(500).json({ error: 'Failed to mark drafts verified.' });
+  }
+});
+
 app.post('/api/ocr/jobs/:jobId/commit', requireAuth, requirePermission('canImportOcr'), async (req: AuthRequest, res) => {
   try {
     const jobId = Number(req.params['jobId']);
+    if (!Number.isFinite(jobId) || jobId <= 0) {
+      res.status(400).json({ error: 'Invalid OCR job ID.' });
+      return;
+    }
     const [job] = await db.select().from(ocrJobs).where(eq(ocrJobs.id, jobId)).limit(1);
     if (!job) {
       res.status(404).json({ error: 'OCR job not found.' });
@@ -1355,22 +1439,100 @@ app.post('/api/ocr/jobs/:jobId/commit', requireAuth, requirePermission('canImpor
         )
       );
 
-    let committed = 0;
-    let duplicates = 0;
+    const eligibleDrafts = drafts.filter((d) => {
+      if (d.committedVoterId) return false;
+      const cleanVoterNo = normalizeDigitsToEn(d.voterNo || '').replace(/\s+/g, '');
+      return Boolean(cleanVoterNo && d.voterNameBn);
+    });
 
-    for (const draft of drafts) {
-      if (draft.committedVoterId) continue;
-      const cleanVoterNo = normalizeDigitsToEn(draft.voterNo || '').trim();
-      if (!cleanVoterNo || !draft.voterNameBn) continue;
+    const uniqueVoterNos = Array.from(
+      new Set(eligibleDrafts.map((d) => normalizeDigitsToEn(d.voterNo || '').replace(/\s+/g, '')))
+    );
 
-      const existing = await db
-        .select({ id: voters.id })
+    const existingVoterNos = new Set<string>();
+    for (let i = 0; i < uniqueVoterNos.length; i += 500) {
+      const chunk = uniqueVoterNos.slice(i, i + 500);
+      const found = await db
+        .select({ voterNo: voters.voterNo })
         .from(voters)
-        .where(eq(voters.voterNo, cleanVoterNo))
-        .limit(1);
+        .where(inArray(voters.voterNo, chunk));
+      found.forEach((f) => existingVoterNos.add(f.voterNo));
+    }
 
-      if (existing[0]) {
-        duplicates += 1;
+    const seenInBatch = new Set<string>();
+    const duplicateDraftIds: number[] = [];
+    const toInsert: Array<{
+      draftId: number;
+      payload: typeof voters.$inferInsert;
+    }> = [];
+
+    for (const draft of eligibleDrafts) {
+      const cleanVoterNo = normalizeDigitsToEn(draft.voterNo || '').replace(/\s+/g, '');
+      if (existingVoterNos.has(cleanVoterNo) || seenInBatch.has(cleanVoterNo)) {
+        duplicateDraftIds.push(draft.id);
+        continue;
+      }
+      seenInBatch.add(cleanVoterNo);
+
+      const cleanSerial = normalizeBengaliText(draft.serialNo || '0');
+      const cleanNameBn = normalizeBengaliText(draft.voterNameBn);
+      const cleanFather = normalizeBengaliText(draft.fatherName || '');
+      const cleanMother = normalizeBengaliText(draft.motherName || '');
+      const cleanDob = normalizeDobFormat(draft.dateOfBirth || '');
+      const cleanOccupation = normalizeBengaliText(draft.occupation || '');
+      const cleanAddress = normalizeBengaliText(draft.houseAddress || '');
+      const cleanArea = normalizeBengaliText(draft.area || 'Unknown');
+      const cleanWard = normalizeBengaliText(draft.wardNo || '1');
+      const cleanUnion = normalizeBengaliText(draft.unionMunicipality || 'Unknown');
+      const cleanUpazila = normalizeBengaliText(draft.upazila || 'Unknown');
+      const cleanDistrict = normalizeBengaliText(draft.district || 'Unknown');
+
+      toInsert.push({
+        draftId: draft.id,
+        payload: {
+          datasetId: job.datasetId,
+          serialNo: cleanSerial,
+          serialNum: parseSerialNumber(cleanSerial),
+          voterNo: cleanVoterNo,
+          voterNameBn: cleanNameBn,
+          voterNameEn: (draft.voterNameEn || '').trim(),
+          fatherName: cleanFather,
+          motherName: cleanMother,
+          parentsStatus: draft.parentsStatus || 'both_alive',
+          dateOfBirth: cleanDob,
+          age: computeAgeFromDob(cleanDob),
+          gender: draft.gender || 'male',
+          occupation: cleanOccupation,
+          houseAddress: cleanAddress,
+          area: cleanArea,
+          wardNo: cleanWard,
+          unionMunicipality: cleanUnion,
+          upazila: cleanUpazila,
+          district: cleanDistrict,
+          sourceType: 'ocr_pdf',
+          ocrConfidence: draft.confidence,
+          verificationStatus: draft.reviewStatus === 'corrected' ? 'corrected' : 'verified',
+          verifiedByUserId: req.authUser!.id,
+          searchText: buildSearchText([
+            cleanSerial,
+            cleanVoterNo,
+            cleanNameBn,
+            draft.voterNameEn,
+            cleanFather,
+            cleanMother,
+            cleanAddress,
+            cleanArea,
+            cleanWard,
+            cleanUnion,
+            cleanUpazila,
+            cleanDistrict,
+          ]),
+        },
+      });
+    }
+
+    if (duplicateDraftIds.length > 0) {
+      for (let i = 0; i < duplicateDraftIds.length; i += 500) {
         await db
           .update(ocrDraftRecords)
           .set({
@@ -1378,63 +1540,42 @@ app.post('/api/ocr/jobs/:jobId/commit', requireAuth, requirePermission('canImpor
             hasWarning: true,
             warningReason: 'Duplicate Voter No already exists in database',
           })
-          .where(eq(ocrDraftRecords.id, draft.id));
-        continue;
+          .where(inArray(ocrDraftRecords.id, duplicateDraftIds.slice(i, i + 500)));
       }
-
-      const [inserted] = await db
-        .insert(voters)
-        .values({
-          datasetId: job.datasetId,
-          serialNo: draft.serialNo || '0',
-          serialNum: parseSerialNumber(draft.serialNo || '0'),
-          voterNo: cleanVoterNo,
-          voterNameBn: draft.voterNameBn,
-          voterNameEn: draft.voterNameEn || '',
-          fatherName: draft.fatherName || '',
-          motherName: draft.motherName || '',
-          parentsStatus: draft.parentsStatus || 'both_alive',
-          dateOfBirth: draft.dateOfBirth || '',
-          gender: draft.gender || 'male',
-          occupation: draft.occupation || '',
-          houseAddress: draft.houseAddress || '',
-          area: draft.area || 'Unknown',
-          wardNo: draft.wardNo || '1',
-          unionMunicipality: draft.unionMunicipality || 'Unknown',
-          upazila: draft.upazila || 'Unknown',
-          district: draft.district || 'Unknown',
-          sourceType: 'ocr_pdf',
-          ocrConfidence: draft.confidence,
-          verificationStatus:
-            draft.reviewStatus === 'corrected' ? 'corrected' : 'verified',
-          verifiedByUserId: req.authUser!.id,
-          searchText: buildSearchText([
-            draft.serialNo,
-            cleanVoterNo,
-            draft.voterNameBn,
-            draft.voterNameEn,
-            draft.fatherName,
-            draft.motherName,
-            draft.houseAddress,
-            draft.area,
-            draft.wardNo,
-            draft.unionMunicipality,
-            draft.upazila,
-            draft.district,
-          ]),
-        })
-        .returning();
-
-      await db
-        .update(ocrDraftRecords)
-        .set({
-          reviewStatus: 'approved',
-          committedVoterId: inserted.id,
-        })
-        .where(eq(ocrDraftRecords.id, draft.id));
-
-      committed += 1;
     }
+
+    let committed = 0;
+    const voterIdByDraftId: Array<{ draftId: number; voterId: number }> = [];
+
+    for (let i = 0; i < toInsert.length; i += 200) {
+      const slice = toInsert.slice(i, i + 200);
+      const insertedRows = await db
+        .insert(voters)
+        .values(slice.map((s) => s.payload))
+        .returning({ id: voters.id });
+      insertedRows.forEach((row, idx) => {
+        voterIdByDraftId.push({ draftId: slice[idx].draftId, voterId: row.id });
+      });
+      committed += insertedRows.length;
+    }
+
+    // Update committed draft records in parallel chunks
+    for (let i = 0; i < voterIdByDraftId.length; i += 25) {
+      const chunk = voterIdByDraftId.slice(i, i + 25);
+      await Promise.all(
+        chunk.map((item) =>
+          db
+            .update(ocrDraftRecords)
+            .set({
+              reviewStatus: 'approved',
+              committedVoterId: item.voterId,
+            })
+            .where(eq(ocrDraftRecords.id, item.draftId))
+        )
+      );
+    }
+
+    const duplicates = duplicateDraftIds.length;
 
     if (job.datasetId) {
       const [{ total }] = await db
@@ -1448,36 +1589,36 @@ app.post('/api/ocr/jobs/:jobId/commit', requireAuth, requirePermission('canImpor
         .where(eq(datasets.id, job.datasetId));
     }
 
-    await db
-      .update(ocrJobs)
-      .set({
-        verifiedCount: job.verifiedCount + committed,
+    await Promise.all([
+      db
+        .update(ocrJobs)
+        .set({
+          verifiedCount: job.verifiedCount + committed,
+          status: 'completed',
+          updatedAt: new Date(),
+        })
+        .where(eq(ocrJobs.id, jobId)),
+      db.insert(importBatches).values({
+        datasetId: job.datasetId,
+        fileName: job.fileName,
+        format: 'pdf_ocr',
+        totalRows: drafts.length,
+        insertedRows: committed,
+        duplicateRows: duplicates,
+        errorRows: 0,
         status: 'completed',
-        updatedAt: new Date(),
-      })
-      .where(eq(ocrJobs.id, jobId));
-
-    await db.insert(importBatches).values({
-      datasetId: job.datasetId,
-      fileName: job.fileName,
-      format: 'pdf_ocr',
-      totalRows: drafts.length,
-      insertedRows: committed,
-      duplicateRows: duplicates,
-      errorRows: 0,
-      status: 'completed',
-      importedByUserId: req.authUser!.id,
-    });
-
-    await writeAuditLog({
-      userId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      action: 'OCR_VERIFY',
-      targetType: 'ocr_job',
-      targetId: String(jobId),
-      details: `Verified and committed ${committed} voter records (${duplicates} duplicates skipped)`,
-      ipAddress: getClientIp(req),
-    });
+        importedByUserId: req.authUser!.id,
+      }),
+      writeAuditLog({
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'OCR_VERIFY',
+        targetType: 'ocr_job',
+        targetId: String(jobId),
+        details: `Verified and committed ${committed} voter records (${duplicates} duplicates skipped)`,
+        ipAddress: getClientIp(req),
+      }),
+    ]);
 
     res.json({ committed, duplicates });
   } catch (error) {
@@ -1490,12 +1631,10 @@ app.post('/api/ocr/jobs/:jobId/commit', requireAuth, requirePermission('canImpor
 
 app.get('/api/datasets', requireAuth, async (_req, res) => {
   try {
-    const list = await db.select().from(datasets).orderBy(desc(datasets.createdAt));
-    const batches = await db
-      .select()
-      .from(importBatches)
-      .orderBy(desc(importBatches.createdAt))
-      .limit(20);
+    const [list, batches] = await Promise.all([
+      db.select().from(datasets).orderBy(desc(datasets.createdAt)),
+      db.select().from(importBatches).orderBy(desc(importBatches.createdAt)).limit(20),
+    ]);
     res.json({ datasets: list, batches });
   } catch (error) {
     console.error('Load datasets failed:', error);
@@ -1506,6 +1645,10 @@ app.get('/api/datasets', requireAuth, async (_req, res) => {
 app.patch('/api/datasets/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid dataset ID.' });
+      return;
+    }
     const body = req.body ?? {};
     const [updated] = await db
       .update(datasets)
@@ -1543,6 +1686,10 @@ app.patch('/api/datasets/:id', requireAuth, requireAdmin, async (req: AuthReques
 app.post('/api/datasets/:id/backup', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid dataset ID.' });
+      return;
+    }
     const [dataset] = await db.select().from(datasets).where(eq(datasets.id, id)).limit(1);
     if (!dataset) {
       res.status(404).json({ error: 'Dataset not found.' });
@@ -1601,13 +1748,13 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
           name: datasetName,
           sourceAuthority,
           version: 'v1.0',
-          district: String(first.district || req.body?.district || 'লক্ষ্মীপুর'),
-          upazila: String(first.upazila || req.body?.upazila || 'লক্ষ্মীপুর সদর'),
-          unionMunicipality: String(
-            first.unionMunicipality || req.body?.unionMunicipality || 'লাহারকান্দি ইউনিয়ন'
+          district: normalizeBengaliText(String(first.district || req.body?.district || 'লক্ষ্মীপুর')),
+          upazila: normalizeBengaliText(String(first.upazila || req.body?.upazila || 'লক্ষ্মীপুর সদর')),
+          unionMunicipality: normalizeBengaliText(
+            String(first.unionMunicipality || req.body?.unionMunicipality || 'লাহারকান্দি ইউনিয়ন')
           ),
-          wardNo: String(first.wardNo || req.body?.wardNo || '৩'),
-          area: String(first.area || req.body?.area || ''),
+          wardNo: normalizeBengaliText(String(first.wardNo || req.body?.wardNo || '৩')),
+          area: normalizeBengaliText(String(first.area || req.body?.area || '')),
           isActive: true,
           offlineAllowed: false,
           importedByUserId: req.authUser!.id,
@@ -1616,15 +1763,16 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
       datasetId = created.id;
     }
 
-    let insertedRows = 0;
     let duplicateRows = 0;
     const errorReport: Array<{ row: number; reason: string }> = [];
+    const seenInFile = new Set<string>();
+    const candidatePayloads: Array<typeof voters.$inferInsert> = [];
 
     for (let i = 0; i < rows.length; i++) {
       const raw = rows[i] ?? {};
-      const voterNameBn = String(raw.voterNameBn || raw.name || '').trim();
-      const voterNo = normalizeDigitsToEn(String(raw.voterNo || raw.nid || '')).trim();
-      const serialNo = String(raw.serialNo || i + 1).trim();
+      const voterNameBn = normalizeBengaliText(String(raw.voterNameBn || raw.name || ''));
+      const voterNo = normalizeDigitsToEn(String(raw.voterNo || raw.nid || '')).replace(/\s+/g, '');
+      const serialNo = normalizeBengaliText(String(raw.serialNo || i + 1));
 
       if (!voterNameBn || !voterNo) {
         errorReport.push({
@@ -1634,39 +1782,47 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
         continue;
       }
 
-      const dup = await db
-        .select({ id: voters.id })
-        .from(voters)
-        .where(eq(voters.voterNo, voterNo))
-        .limit(1);
-
-      if (dup[0]) {
+      if (seenInFile.has(voterNo)) {
         duplicateRows += 1;
         continue;
       }
+      seenInFile.add(voterNo);
 
-      const areaVal = String(raw.area || req.body?.area || 'General').trim();
-      const wardVal = String(raw.wardNo || req.body?.wardNo || '1').trim();
-      const unionVal = String(raw.unionMunicipality || req.body?.unionMunicipality || 'General').trim();
-      const upazilaVal = String(raw.upazila || req.body?.upazila || 'General').trim();
-      const districtVal = String(raw.district || req.body?.district || 'General').trim();
+      const areaVal = normalizeBengaliText(String(raw.area || req.body?.area || 'General'));
+      const wardVal = normalizeBengaliText(String(raw.wardNo || req.body?.wardNo || '1'));
+      const unionVal = normalizeBengaliText(
+        String(raw.unionMunicipality || req.body?.unionMunicipality || 'General')
+      );
+      const upazilaVal = normalizeBengaliText(String(raw.upazila || req.body?.upazila || 'General'));
+      const districtVal = normalizeBengaliText(String(raw.district || req.body?.district || 'General'));
+      const fatherVal = normalizeBengaliText(String(raw.fatherName || ''));
+      const motherVal = normalizeBengaliText(String(raw.motherName || ''));
+      const dobVal = normalizeDobFormat(String(raw.dateOfBirth || ''));
+      const occVal = normalizeBengaliText(String(raw.occupation || ''));
+      const addrVal = normalizeBengaliText(String(raw.houseAddress || ''));
+      const nameEnVal = String(raw.voterNameEn || '').trim();
+      const rawGender = String(raw.gender || 'male').toLowerCase();
 
-      await db.insert(voters).values({
+      candidatePayloads.push({
         datasetId,
         serialNo,
         serialNum: parseSerialNumber(serialNo),
         voterNo,
         voterNameBn,
-        voterNameEn: String(raw.voterNameEn || '').trim(),
-        fatherName: String(raw.fatherName || '').trim(),
-        motherName: String(raw.motherName || '').trim(),
+        voterNameEn: nameEnVal,
+        fatherName: fatherVal,
+        motherName: motherVal,
         parentsStatus: String(raw.parentsStatus || 'both_alive'),
-        dateOfBirth: String(raw.dateOfBirth || '').trim(),
-        gender: String(raw.gender || 'male').toLowerCase().includes('f') || String(raw.gender || '').includes('মহিলা')
-          ? 'female'
-          : 'male',
-        occupation: String(raw.occupation || '').trim(),
-        houseAddress: String(raw.houseAddress || '').trim(),
+        dateOfBirth: dobVal,
+        age: computeAgeFromDob(dobVal),
+        gender:
+          rawGender.includes('f') || rawGender.includes('মহিলা')
+            ? 'female'
+            : rawGender.includes('other') || rawGender.includes('অন্যান্য')
+              ? 'other'
+              : 'male',
+        occupation: occVal,
+        houseAddress: addrVal,
         area: areaVal,
         wardNo: wardVal,
         unionMunicipality: unionVal,
@@ -1679,10 +1835,10 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
           serialNo,
           voterNo,
           voterNameBn,
-          raw.voterNameEn,
-          raw.fatherName,
-          raw.motherName,
-          raw.houseAddress,
+          nameEnVal,
+          fatherVal,
+          motherVal,
+          addrVal,
           areaVal,
           wardVal,
           unionVal,
@@ -1690,8 +1846,31 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
           districtVal,
         ]),
       });
+    }
 
-      insertedRows += 1;
+    const existingVoterNos = new Set<string>();
+    const allVoterNos = candidatePayloads.map((p) => p.voterNo);
+    for (let i = 0; i < allVoterNos.length; i += 1000) {
+      const found = await db
+        .select({ voterNo: voters.voterNo })
+        .from(voters)
+        .where(inArray(voters.voterNo, allVoterNos.slice(i, i + 1000)));
+      found.forEach((f) => existingVoterNos.add(f.voterNo));
+    }
+
+    const toInsert = candidatePayloads.filter((p) => {
+      if (existingVoterNos.has(p.voterNo)) {
+        duplicateRows += 1;
+        return false;
+      }
+      return true;
+    });
+
+    let insertedRows = 0;
+    for (let i = 0; i < toInsert.length; i += 250) {
+      const chunk = toInsert.slice(i, i + 250);
+      await db.insert(voters).values(chunk);
+      insertedRows += chunk.length;
     }
 
     const [{ total }] = await db
@@ -1699,26 +1878,24 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
       .from(voters)
       .where(eq(voters.datasetId, datasetId));
 
-    await db
-      .update(datasets)
-      .set({ recordCount: Number(total) })
-      .where(eq(datasets.id, datasetId));
-
-    const [batch] = await db
-      .insert(importBatches)
-      .values({
-        datasetId,
-        fileName,
-        format,
-        totalRows: rows.length,
-        insertedRows,
-        duplicateRows,
-        errorRows: errorReport.length,
-        errorReportJson: errorReport,
-        status: 'completed',
-        importedByUserId: req.authUser!.id,
-      })
-      .returning();
+    const [, [batch]] = await Promise.all([
+      db.update(datasets).set({ recordCount: Number(total) }).where(eq(datasets.id, datasetId)),
+      db
+        .insert(importBatches)
+        .values({
+          datasetId,
+          fileName,
+          format,
+          totalRows: rows.length,
+          insertedRows,
+          duplicateRows,
+          errorRows: errorReport.length,
+          errorReportJson: errorReport,
+          status: 'completed',
+          importedByUserId: req.authUser!.id,
+        })
+        .returning(),
+    ]);
 
     await writeAuditLog({
       userId: req.authUser!.id,
@@ -1740,145 +1917,215 @@ app.post('/api/import/batch', requireAuth, requireAdmin, async (req: AuthRequest
 // ==================== BOOKMARKS & SEARCH HISTORY ====================
 
 app.get('/api/bookmark-groups', requireAuth, async (req: AuthRequest, res) => {
-  const groups = await db
-    .select()
-    .from(bookmarkGroups)
-    .where(eq(bookmarkGroups.userId, req.authUser!.id))
-    .orderBy(bookmarkGroups.createdAt);
-  res.json({ groups });
+  try {
+    const groups = await db
+      .select()
+      .from(bookmarkGroups)
+      .where(eq(bookmarkGroups.userId, req.authUser!.id))
+      .orderBy(bookmarkGroups.createdAt);
+    res.json({ groups });
+  } catch (error) {
+    console.error('Load bookmark groups failed:', error);
+    res.status(500).json({ error: 'Failed to load bookmark groups.' });
+  }
 });
 
 app.post('/api/bookmark-groups', requireAuth, async (req: AuthRequest, res) => {
-  const name = String(req.body?.name || '').trim();
-  const color = String(req.body?.color || '#1d4ed8').trim();
-  if (!name) {
-    res.status(400).json({ error: 'Group name is required.' });
-    return;
+  try {
+    const name = normalizeBengaliText(String(req.body?.name || ''));
+    const color = String(req.body?.color || '#1d4ed8').trim();
+    if (!name) {
+      res.status(400).json({ error: 'Group name is required.' });
+      return;
+    }
+    const [group] = await db
+      .insert(bookmarkGroups)
+      .values({ userId: req.authUser!.id, name, color })
+      .returning();
+    res.json({ group });
+  } catch (error) {
+    console.error('Create bookmark group failed:', error);
+    res.status(500).json({ error: 'Failed to create bookmark group.' });
   }
-  const [group] = await db
-    .insert(bookmarkGroups)
-    .values({ userId: req.authUser!.id, name, color })
-    .returning();
-  res.json({ group });
 });
 
 app.delete('/api/bookmark-groups/:id', requireAuth, async (req: AuthRequest, res) => {
-  const id = Number(req.params['id']);
-  await db
-    .delete(bookmarkGroups)
-    .where(and(eq(bookmarkGroups.id, id), eq(bookmarkGroups.userId, req.authUser!.id)));
-  res.json({ success: true });
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid group ID.' });
+      return;
+    }
+    await db
+      .delete(bookmarkGroups)
+      .where(and(eq(bookmarkGroups.id, id), eq(bookmarkGroups.userId, req.authUser!.id)));
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete bookmark group failed:', error);
+    res.status(500).json({ error: 'Failed to delete bookmark group.' });
+  }
 });
 
 app.get('/api/bookmarks', requireAuth, async (req: AuthRequest, res) => {
-  const user = req.authUser!;
-  const rows = await db
-    .select({
-      bookmark: bookmarks,
-      voter: voters,
-      group: bookmarkGroups,
-    })
-    .from(bookmarks)
-    .innerJoin(voters, eq(bookmarks.voterId, voters.id))
-    .leftJoin(bookmarkGroups, eq(bookmarks.groupId, bookmarkGroups.id))
-    .where(eq(bookmarks.userId, user.id))
-    .orderBy(desc(bookmarks.createdAt));
+  try {
+    const user = req.authUser!;
+    const rows = await db
+      .select({
+        bookmark: bookmarks,
+        voter: voters,
+        group: bookmarkGroups,
+      })
+      .from(bookmarks)
+      .innerJoin(voters, eq(bookmarks.voterId, voters.id))
+      .leftJoin(bookmarkGroups, eq(bookmarks.groupId, bookmarkGroups.id))
+      .where(eq(bookmarks.userId, user.id))
+      .orderBy(desc(bookmarks.createdAt));
 
-  res.json({
-    bookmarks: rows.map((r) => ({
-      id: r.bookmark.id,
-      voterId: r.bookmark.voterId,
-      groupId: r.bookmark.groupId,
-      groupName: r.group?.name ?? null,
-      groupColor: r.group?.color ?? null,
-      note: r.bookmark.note ?? '',
-      createdAt: r.bookmark.createdAt,
-      voter: sanitizeVoterForUser(r.voter, user.role, user.permissions),
-    })),
-  });
+    res.json({
+      bookmarks: rows.map((r) => ({
+        id: r.bookmark.id,
+        voterId: r.bookmark.voterId,
+        groupId: r.bookmark.groupId,
+        groupName: r.group?.name ?? null,
+        groupColor: r.group?.color ?? null,
+        note: r.bookmark.note ?? '',
+        createdAt: r.bookmark.createdAt,
+        voter: sanitizeVoterForUser(r.voter, user.role, user.permissions),
+      })),
+    });
+  } catch (error) {
+    console.error('Load bookmarks failed:', error);
+    res.status(500).json({ error: 'Failed to load bookmarks.' });
+  }
 });
 
 app.post('/api/bookmarks', requireAuth, async (req: AuthRequest, res) => {
-  const voterId = Number(req.body?.voterId);
-  const groupId = req.body?.groupId ? Number(req.body.groupId) : null;
-  const note = String(req.body?.note || '').trim();
-  if (!Number.isFinite(voterId)) {
-    res.status(400).json({ error: 'Valid voterId is required.' });
-    return;
-  }
+  try {
+    const voterId = Number(req.body?.voterId);
+    const groupId = req.body?.groupId ? Number(req.body.groupId) : null;
+    const note = normalizeBengaliText(String(req.body?.note || ''));
+    if (!Number.isFinite(voterId) || voterId <= 0) {
+      res.status(400).json({ error: 'Valid voterId is required.' });
+      return;
+    }
 
-  const existing = await db
-    .select()
-    .from(bookmarks)
-    .where(
-      and(eq(bookmarks.userId, req.authUser!.id), eq(bookmarks.voterId, voterId))
-    )
-    .limit(1);
+    const existing = await db
+      .select()
+      .from(bookmarks)
+      .where(
+        and(eq(bookmarks.userId, req.authUser!.id), eq(bookmarks.voterId, voterId))
+      )
+      .limit(1);
 
-  if (existing[0]) {
-    const [updated] = await db
-      .update(bookmarks)
-      .set({ groupId, note })
-      .where(eq(bookmarks.id, existing[0].id))
+    if (existing[0]) {
+      const [updated] = await db
+        .update(bookmarks)
+        .set({ groupId, note })
+        .where(eq(bookmarks.id, existing[0].id))
+        .returning();
+      res.json({ bookmark: updated });
+      return;
+    }
+
+    const [created] = await db
+      .insert(bookmarks)
+      .values({
+        userId: req.authUser!.id,
+        voterId,
+        groupId,
+        note,
+      })
       .returning();
-    res.json({ bookmark: updated });
-    return;
+    res.json({ bookmark: created });
+  } catch (error) {
+    console.error('Save bookmark failed:', error);
+    res.status(500).json({ error: 'Failed to save bookmark.' });
   }
-
-  const [created] = await db
-    .insert(bookmarks)
-    .values({
-      userId: req.authUser!.id,
-      voterId,
-      groupId,
-      note,
-    })
-    .returning();
-  res.json({ bookmark: created });
 });
 
 app.patch('/api/bookmarks/:id', requireAuth, async (req: AuthRequest, res) => {
-  const id = Number(req.params['id']);
-  const [updated] = await db
-    .update(bookmarks)
-    .set({
-      ...(req.body?.groupId !== undefined ? { groupId: req.body.groupId ? Number(req.body.groupId) : null } : {}),
-      ...(req.body?.note !== undefined ? { note: String(req.body.note) } : {}),
-    })
-    .where(and(eq(bookmarks.id, id), eq(bookmarks.userId, req.authUser!.id)))
-    .returning();
-  res.json({ bookmark: updated });
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid bookmark ID.' });
+      return;
+    }
+    const [updated] = await db
+      .update(bookmarks)
+      .set({
+        ...(req.body?.groupId !== undefined ? { groupId: req.body.groupId ? Number(req.body.groupId) : null } : {}),
+        ...(req.body?.note !== undefined ? { note: normalizeBengaliText(String(req.body.note)) } : {}),
+      })
+      .where(and(eq(bookmarks.id, id), eq(bookmarks.userId, req.authUser!.id)))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Bookmark not found.' });
+      return;
+    }
+    res.json({ bookmark: updated });
+  } catch (error) {
+    console.error('Update bookmark failed:', error);
+    res.status(500).json({ error: 'Failed to update bookmark.' });
+  }
 });
 
 app.delete('/api/bookmarks/:id', requireAuth, async (req: AuthRequest, res) => {
-  const id = Number(req.params['id']);
-  await db
-    .delete(bookmarks)
-    .where(and(eq(bookmarks.id, id), eq(bookmarks.userId, req.authUser!.id)));
-  res.json({ success: true });
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid bookmark ID.' });
+      return;
+    }
+    await db
+      .delete(bookmarks)
+      .where(and(eq(bookmarks.id, id), eq(bookmarks.userId, req.authUser!.id)));
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete bookmark failed:', error);
+    res.status(500).json({ error: 'Failed to delete bookmark.' });
+  }
 });
 
 app.get('/api/history', requireAuth, async (req: AuthRequest, res) => {
-  const history = await db
-    .select()
-    .from(searchHistory)
-    .where(eq(searchHistory.userId, req.authUser!.id))
-    .orderBy(desc(searchHistory.createdAt))
-    .limit(50);
-  res.json({ history });
+  try {
+    const history = await db
+      .select()
+      .from(searchHistory)
+      .where(eq(searchHistory.userId, req.authUser!.id))
+      .orderBy(desc(searchHistory.createdAt))
+      .limit(50);
+    res.json({ history });
+  } catch (error) {
+    console.error('Load history failed:', error);
+    res.status(500).json({ error: 'Failed to load search history.' });
+  }
 });
 
 app.delete('/api/history/:id', requireAuth, async (req: AuthRequest, res) => {
-  const id = Number(req.params['id']);
-  await db
-    .delete(searchHistory)
-    .where(and(eq(searchHistory.id, id), eq(searchHistory.userId, req.authUser!.id)));
-  res.json({ success: true });
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid history ID.' });
+      return;
+    }
+    await db
+      .delete(searchHistory)
+      .where(and(eq(searchHistory.id, id), eq(searchHistory.userId, req.authUser!.id)));
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete history failed:', error);
+    res.status(500).json({ error: 'Failed to delete search history item.' });
+  }
 });
 
 app.delete('/api/history', requireAuth, async (req: AuthRequest, res) => {
-  await db.delete(searchHistory).where(eq(searchHistory.userId, req.authUser!.id));
-  res.json({ success: true });
+  try {
+    await db.delete(searchHistory).where(eq(searchHistory.userId, req.authUser!.id));
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Clear history failed:', error);
+    res.status(500).json({ error: 'Failed to clear search history.' });
+  }
 });
 
 // ==================== OFFLINE SYNC (APPROVED DATASETS ONLY) ====================
@@ -1891,31 +2138,40 @@ app.post('/api/offline/sync', requireAuth, async (req: AuthRequest, res) => {
       ? req.body.pendingBookmarkNotes
       : [];
 
-    // Sync any offline queued bookmark note changes
-    for (const item of pendingNotes) {
-      if (item?.voterId && typeof item.note === 'string') {
-        const existing = await db
-          .select()
-          .from(bookmarks)
-          .where(
-            and(
-              eq(bookmarks.userId, user.id),
-              eq(bookmarks.voterId, Number(item.voterId))
-            )
-          )
-          .limit(1);
-        if (existing[0]) {
-          await db
-            .update(bookmarks)
-            .set({ note: item.note })
-            .where(eq(bookmarks.id, existing[0].id));
+    // Sync any offline queued bookmark note changes in batch
+    const validPending = pendingNotes.filter(
+      (item: { voterId?: unknown; note?: unknown }) =>
+        Number.isFinite(Number(item?.voterId)) &&
+        Number(item?.voterId) > 0 &&
+        typeof item?.note === 'string'
+    ) as Array<{ voterId: number; note: string }>;
+
+    if (validPending.length > 0) {
+      const voterIds = Array.from(new Set(validPending.map((p) => Number(p.voterId))));
+      const existingBookmarks = await db
+        .select()
+        .from(bookmarks)
+        .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.voterId, voterIds)));
+      const byVoterId = new Map(existingBookmarks.map((b) => [b.voterId, b]));
+
+      const toInsertBookmarks: Array<typeof bookmarks.$inferInsert> = [];
+      const updatePromises: Promise<unknown>[] = [];
+      for (const item of validPending) {
+        const vid = Number(item.voterId);
+        const found = byVoterId.get(vid);
+        if (found) {
+          updatePromises.push(
+            db.update(bookmarks).set({ note: item.note }).where(eq(bookmarks.id, found.id))
+          );
         } else {
-          await db.insert(bookmarks).values({
-            userId: user.id,
-            voterId: Number(item.voterId),
-            note: item.note,
-          });
+          toInsertBookmarks.push({ userId: user.id, voterId: vid, note: item.note });
         }
+      }
+      if (toInsertBookmarks.length > 0) {
+        await db.insert(bookmarks).values(toInsertBookmarks);
+      }
+      if (updatePromises.length > 0) {
+        await Promise.all(updatePromises);
       }
     }
 
@@ -1949,27 +2205,28 @@ app.post('/api/offline/sync', requireAuth, async (req: AuthRequest, res) => {
       .limit(500);
 
     const now = new Date();
-    if (req.deviceId) {
-      await db
-        .update(deviceSessions)
-        .set({ lastSyncAt: now, lastActiveAt: now })
-        .where(
-          and(
-            eq(deviceSessions.userId, user.id),
-            eq(deviceSessions.deviceId, req.deviceId)
-          )
-        );
-    }
-
-    await writeAuditLog({
-      userId: user.id,
-      actorEmail: user.email,
-      action: 'OFFLINE_SYNC',
-      targetType: 'dataset',
-      targetId: String(targetDataset.id),
-      details: `Synced ${rows.length} approved offline records from "${targetDataset.name}"`,
-      ipAddress: getClientIp(req),
-    });
+    await Promise.all([
+      req.deviceId
+        ? db
+            .update(deviceSessions)
+            .set({ lastSyncAt: now, lastActiveAt: now })
+            .where(
+              and(
+                eq(deviceSessions.userId, user.id),
+                eq(deviceSessions.deviceId, req.deviceId)
+              )
+            )
+        : Promise.resolve(),
+      writeAuditLog({
+        userId: user.id,
+        actorEmail: user.email,
+        action: 'OFFLINE_SYNC',
+        targetType: 'dataset',
+        targetId: String(targetDataset.id),
+        details: `Synced ${rows.length} approved offline records from "${targetDataset.name}"`,
+        ipAddress: getClientIp(req),
+      }),
+    ]);
 
     res.json({
       dataset: targetDataset,
@@ -1985,23 +2242,28 @@ app.post('/api/offline/sync', requireAuth, async (req: AuthRequest, res) => {
 // ==================== ADMIN PANEL ROUTES ====================
 
 app.get('/api/admin/users', requireAuth, requireAdmin, async (_req, res) => {
-  const list = await db
-    .select({
-      id: users.id,
-      uid: users.uid,
-      email: users.email,
-      username: users.username,
-      displayName: users.displayName,
-      role: users.role,
-      permissions: users.permissions,
-      isActive: users.isActive,
-      lastLoginAt: users.lastLoginAt,
-      createdAt: users.createdAt,
-    })
-    .from(users)
-    .orderBy(desc(users.createdAt));
+  try {
+    const list = await db
+      .select({
+        id: users.id,
+        uid: users.uid,
+        email: users.email,
+        username: users.username,
+        displayName: users.displayName,
+        role: users.role,
+        permissions: users.permissions,
+        isActive: users.isActive,
+        lastLoginAt: users.lastLoginAt,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .orderBy(desc(users.createdAt));
 
-  res.json({ users: list });
+    res.json({ users: list });
+  } catch (error) {
+    console.error('Load users failed:', error);
+    res.status(500).json({ error: 'Failed to load user list.' });
+  }
 });
 
 app.post('/api/admin/users', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
@@ -2070,11 +2332,21 @@ app.post('/api/admin/users', requireAuth, requireAdmin, async (req: AuthRequest,
 app.patch('/api/admin/users/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
     const body = req.body ?? {};
     const updates: Record<string, unknown> = { updatedAt: new Date() };
 
     if (body.displayName !== undefined) updates.displayName = String(body.displayName);
-    if (body.role !== undefined) updates.role = String(body.role);
+    if (body.role !== undefined) {
+      const nextRole = String(body.role);
+      updates.role = nextRole;
+      if (body.permissions === undefined && DEFAULT_ROLE_PERMISSIONS[nextRole]) {
+        updates.permissions = DEFAULT_ROLE_PERMISSIONS[nextRole];
+      }
+    }
     if (body.permissions !== undefined) updates.permissions = body.permissions;
     if (body.isActive !== undefined) updates.isActive = Boolean(body.isActive);
     if (body.newPassword && String(body.newPassword).length >= 8) {
@@ -2121,78 +2393,134 @@ app.patch('/api/admin/users/:id', requireAuth, requireAdmin, async (req: AuthReq
 });
 
 app.delete('/api/admin/users/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
-  const id = Number(req.params['id']);
-  if (id === req.authUser!.id) {
-    res.status(400).json({ error: 'You cannot delete your own active admin account.' });
-    return;
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
+    if (id === req.authUser!.id) {
+      res.status(400).json({ error: 'You cannot delete your own active admin account.' });
+      return;
+    }
+    await db.delete(users).where(eq(users.id, id));
+    await writeAuditLog({
+      userId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      action: 'USER_DELETE',
+      targetType: 'user',
+      targetId: String(id),
+      details: `Deleted user ID ${id}`,
+      ipAddress: getClientIp(req),
+      severity: 'critical',
+    });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete user failed:', error);
+    res.status(500).json({ error: 'Failed to delete user.' });
   }
-  await db.delete(users).where(eq(users.id, id));
-  await writeAuditLog({
-    userId: req.authUser!.id,
-    actorEmail: req.authUser!.email,
-    action: 'USER_DELETE',
-    targetType: 'user',
-    targetId: String(id),
-    details: `Deleted user ID ${id}`,
-    ipAddress: getClientIp(req),
-    severity: 'critical',
-  });
-  res.json({ success: true });
 });
 
 app.get('/api/admin/devices', requireAuth, requireAdmin, async (_req, res) => {
-  const rows = await db
-    .select({
-      device: deviceSessions,
-      userEmail: users.email,
-      userName: users.displayName,
-    })
-    .from(deviceSessions)
-    .innerJoin(users, eq(deviceSessions.userId, users.id))
-    .orderBy(desc(deviceSessions.lastActiveAt))
-    .limit(50);
+  try {
+    const rows = await db
+      .select({
+        device: deviceSessions,
+        userEmail: users.email,
+        userName: users.displayName,
+      })
+      .from(deviceSessions)
+      .innerJoin(users, eq(deviceSessions.userId, users.id))
+      .orderBy(desc(deviceSessions.lastActiveAt))
+      .limit(50);
 
-  res.json({
-    devices: rows.map((r) => ({
-      ...r.device,
-      userEmail: r.userEmail,
-      userName: r.userName,
-    })),
-  });
+    res.json({
+      devices: rows.map((r) => ({
+        ...r.device,
+        userEmail: r.userEmail,
+        userName: r.userName,
+      })),
+    });
+  } catch (error) {
+    console.error('Load devices failed:', error);
+    res.status(500).json({ error: 'Failed to load device sessions.' });
+  }
 });
 
 app.post('/api/admin/devices/:id/revoke', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
-  const id = Number(req.params['id']);
-  const revoke = Boolean(req.body?.isRevoked ?? true);
-  const [updated] = await db
-    .update(deviceSessions)
-    .set({ isRevoked: revoke, offlineApproved: revoke ? false : true })
-    .where(eq(deviceSessions.id, id))
-    .returning();
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid device ID.' });
+      return;
+    }
+    const revoke = Boolean(req.body?.isRevoked ?? true);
+    const [updated] = await db
+      .update(deviceSessions)
+      .set({ isRevoked: revoke, offlineApproved: revoke ? false : true })
+      .where(eq(deviceSessions.id, id))
+      .returning();
 
-  await writeAuditLog({
-    userId: req.authUser!.id,
-    actorEmail: req.authUser!.email,
-    action: 'DEVICE_REVOKE',
-    targetType: 'device',
-    targetId: String(id),
-    details: `${revoke ? 'Revoked' : 'Restored'} device access (${updated?.deviceLabel || id})`,
-    ipAddress: getClientIp(req),
-    severity: revoke ? 'critical' : 'info',
-  });
+    if (!updated) {
+      res.status(404).json({ error: 'Device session not found.' });
+      return;
+    }
 
-  res.json({ device: updated });
+    await writeAuditLog({
+      userId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      action: 'DEVICE_REVOKE',
+      targetType: 'device',
+      targetId: String(id),
+      details: `${revoke ? 'Revoked' : 'Restored'} device access (${updated.deviceLabel || id})`,
+      ipAddress: getClientIp(req),
+      severity: revoke ? 'critical' : 'info',
+    });
+
+    res.json({ device: updated });
+  } catch (error) {
+    console.error('Device revoke failed:', error);
+    res.status(500).json({ error: 'Failed to update device status.' });
+  }
 });
 
 app.get('/api/admin/audit-logs', requireAuth, requireAdmin, async (req, res) => {
-  const severity = String(req.query['severity'] || 'all');
-  const logs = await db
-    .select()
-    .from(auditLogs)
-    .where(severity !== 'all' ? eq(auditLogs.severity, severity) : undefined)
-    .orderBy(desc(auditLogs.createdAt))
-    .limit(100);
-  res.json({ logs });
+  try {
+    const severity = String(req.query['severity'] || 'all');
+    const logs = await db
+      .select()
+      .from(auditLogs)
+      .where(severity !== 'all' ? eq(auditLogs.severity, severity) : undefined)
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(100);
+    res.json({ logs });
+  } catch (error) {
+    console.error('Load audit logs failed:', error);
+    res.status(500).json({ error: 'Failed to load audit logs.' });
+  }
+});
+
+// Guarantee /api/* routes always respond with JSON (never HTML fallback or default HTML error pages)
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use((err: unknown, req: Request, res: Response, next: express.NextFunction) => {
+  if (!req.path.startsWith('/api/')) {
+    return next(err);
+  }
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status) || 500
+      : 500;
+  const message =
+    status === 413
+      ? 'Uploaded payload exceeds size limit.'
+      : err instanceof Error
+        ? err.message
+        : 'Internal server error.';
+  console.error(`API middleware error (${status}) on ${req.method} ${req.path}:`, err);
+  res.status(status).json({ error: message });
 });
 
 // ==================== VITE / STATIC SERVING ====================

@@ -7,7 +7,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { toDisplayDigits, TRANSLATIONS } from '../i18n.ts';
+import { normalizeSearchString, toDisplayDigits, TRANSLATIONS } from '../i18n.ts';
 import { apiFetch } from '../lib/api.ts';
 import type {
   AppLanguage,
@@ -44,6 +44,8 @@ export const BookmarksAndHistory: React.FC<BookmarksAndHistoryProps> = ({
   const [newGroupName, setNewGroupName] = useState('');
   const [editingNoteId, setEditingNoteId] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     setTab(initialTab);
@@ -52,7 +54,9 @@ export const BookmarksAndHistory: React.FC<BookmarksAndHistoryProps> = ({
   const loadHistory = () => {
     apiFetch<{ history: SearchHistoryItem[] }>('/api/history')
       .then((res) => setHistory(res.history))
-      .catch(() => {});
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load search history.');
+      });
   };
 
   useEffect(() => {
@@ -61,50 +65,78 @@ export const BookmarksAndHistory: React.FC<BookmarksAndHistoryProps> = ({
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newGroupName.trim()) return;
-    await apiFetch('/api/bookmark-groups', {
-      method: 'POST',
-      body: JSON.stringify({ name: newGroupName.trim() }),
-    });
-    setNewGroupName('');
-    onRefreshBookmarks();
+    if (!newGroupName.trim() || busy) return;
+    setError('');
+    setBusy(true);
+    try {
+      await apiFetch('/api/bookmark-groups', {
+        method: 'POST',
+        body: JSON.stringify({ name: newGroupName.trim() }),
+      });
+      setNewGroupName('');
+      onRefreshBookmarks();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create group.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleDeleteBookmark = async (id: number) => {
-    await apiFetch(`/api/bookmarks/${id}`, { method: 'DELETE' });
-    onRefreshBookmarks();
+    setError('');
+    try {
+      await apiFetch(`/api/bookmarks/${id}`, { method: 'DELETE' });
+      onRefreshBookmarks();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete bookmark.');
+    }
   };
 
   const handleSaveNote = async (id: number) => {
-    await apiFetch(`/api/bookmarks/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ note: noteDraft }),
-    });
-    setEditingNoteId(null);
-    onRefreshBookmarks();
+    setError('');
+    try {
+      await apiFetch(`/api/bookmarks/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ note: noteDraft }),
+      });
+      setEditingNoteId(null);
+      onRefreshBookmarks();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save note.');
+    }
   };
 
   const handleDeleteHistory = async (id: number) => {
-    await apiFetch(`/api/history/${id}`, { method: 'DELETE' });
-    loadHistory();
+    setError('');
+    try {
+      await apiFetch(`/api/history/${id}`, { method: 'DELETE' });
+      loadHistory();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete history entry.');
+    }
   };
 
   const handleClearHistory = async () => {
-    await apiFetch('/api/history', { method: 'DELETE' });
-    setHistory([]);
+    setError('');
+    try {
+      await apiFetch('/api/history', { method: 'DELETE' });
+      setHistory([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear history.');
+    }
   };
 
   const filteredBookmarks = bookmarks.filter((b) => {
     if (selectedGroup !== 'all' && String(b.groupId || '') !== selectedGroup) {
       return false;
     }
-    if (!searchBookmarks.trim()) return true;
-    const q = searchBookmarks.toLowerCase();
+    const q = normalizeSearchString(searchBookmarks);
+    if (!q) return true;
     return (
-      b.voter.voterNameBn.toLowerCase().includes(q) ||
-      b.voter.voterNo.toLowerCase().includes(q) ||
-      b.voter.area.toLowerCase().includes(q) ||
-      b.note.toLowerCase().includes(q)
+      normalizeSearchString(b.voter.voterNameBn).includes(q) ||
+      normalizeSearchString(b.voter.voterNo).includes(q) ||
+      normalizeSearchString(b.voter.area).includes(q) ||
+      normalizeSearchString(b.note).includes(q)
     );
   });
 
@@ -152,6 +184,12 @@ export const BookmarksAndHistory: React.FC<BookmarksAndHistoryProps> = ({
           </div>
         </div>
       </div>
+
+      {error && (
+        <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
+          {error}
+        </div>
+      )}
 
       {tab === 'bookmarks' ? (
         <div className="space-y-4">

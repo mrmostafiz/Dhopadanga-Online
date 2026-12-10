@@ -1,16 +1,16 @@
 import type { VoterRecord } from '../types.ts';
 
 const DB_NAME = 'vlps_encrypted_offline_vault';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_RECORDS = 'approved_records';
 const STORE_META = 'vault_meta';
 const STORE_PENDING = 'pending_sync';
+const CHUNK_SIZE = 100;
 
-interface EncryptedEnvelope {
-  id: number;
-  datasetId: number | null;
-  iv: number[];
-  ciphertext: number[];
+interface EncryptedChunkEnvelope {
+  chunkIndex: number;
+  iv: Uint8Array;
+  ciphertext: Uint8Array;
 }
 
 export interface OfflineVaultMeta {
@@ -30,13 +30,37 @@ export interface PendingOfflineChange {
   createdAt: string;
 }
 
+// Fast in-memory session caches (purged on logout / vault clear)
+const derivedKeyCache = new Map<string, Promise<CryptoKey>>();
+const decryptedSessionCache = new Map<string, VoterRecord[]>();
+
+function cacheScopeKey(ownerUid: string, deviceId: string): string {
+  return `${ownerUid}::${deviceId}`;
+}
+
+export function clearDecryptedMemoryCache(): void {
+  decryptedSessionCache.clear();
+  derivedKeyCache.clear();
+}
+
 function openVaultDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (event) => {
       const db = req.result;
+      const oldVersion = event.oldVersion ?? 0;
+
+      if (oldVersion < 2) {
+        if (db.objectStoreNames.contains(STORE_RECORDS)) {
+          db.deleteObjectStore(STORE_RECORDS);
+        }
+        if (db.objectStoreNames.contains(STORE_META)) {
+          db.deleteObjectStore(STORE_META);
+        }
+      }
+
       if (!db.objectStoreNames.contains(STORE_RECORDS)) {
-        db.createObjectStore(STORE_RECORDS, { keyPath: 'id' });
+        db.createObjectStore(STORE_RECORDS, { keyPath: 'chunkIndex' });
       }
       if (!db.objectStoreNames.contains(STORE_META)) {
         db.createObjectStore(STORE_META, { keyPath: 'key' });
@@ -53,27 +77,36 @@ function openVaultDb(): Promise<IDBDatabase> {
   });
 }
 
-async function deriveAesKey(ownerUid: string, deviceId: string): Promise<CryptoKey> {
-  const enc = new TextEncoder();
-  const baseKey = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(`${ownerUid}::${deviceId}::vlps-offline-key-v1`),
-    { name: 'PBKDF2' },
-    false,
-    ['deriveKey']
-  );
-  return crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: enc.encode('vlps-bangladesh-ward-vault'),
-      iterations: 60000,
-      hash: 'SHA-256',
-    },
-    baseKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
+function deriveAesKey(ownerUid: string, deviceId: string): Promise<CryptoKey> {
+  const scope = cacheScopeKey(ownerUid, deviceId);
+  const cached = derivedKeyCache.get(scope);
+  if (cached) return cached;
+
+  const promise = (async () => {
+    const enc = new TextEncoder();
+    const baseKey = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(`${ownerUid}::${deviceId}::vlps-offline-key-v1`),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveKey']
+    );
+    return crypto.subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: enc.encode('vlps-bangladesh-ward-vault'),
+        iterations: 60000,
+        hash: 'SHA-256',
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  })();
+
+  derivedKeyCache.set(scope, promise);
+  return promise;
 }
 
 export async function saveApprovedOfflineRecords(params: {
@@ -87,22 +120,29 @@ export async function saveApprovedOfflineRecords(params: {
   const key = await deriveAesKey(params.ownerUid, params.deviceId);
   const enc = new TextEncoder();
 
-  const envelopes: EncryptedEnvelope[] = [];
-  for (const record of params.records) {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const encoded = enc.encode(JSON.stringify(record));
-    const encrypted = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv },
-      key,
-      encoded
-    );
-    envelopes.push({
-      id: record.id,
-      datasetId: record.datasetId,
-      iv: Array.from(iv),
-      ciphertext: Array.from(new Uint8Array(encrypted)),
-    });
-  }
+  const chunkEnvelopes: EncryptedChunkEnvelope[] = [];
+  const totalChunks = Math.ceil(params.records.length / CHUNK_SIZE);
+
+  await Promise.all(
+    Array.from({ length: totalChunks }, async (_, chunkIndex) => {
+      const slice = params.records.slice(
+        chunkIndex * CHUNK_SIZE,
+        (chunkIndex + 1) * CHUNK_SIZE
+      );
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encoded = enc.encode(JSON.stringify(slice));
+      const encrypted = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv },
+        key,
+        encoded
+      );
+      chunkEnvelopes[chunkIndex] = {
+        chunkIndex,
+        iv,
+        ciphertext: new Uint8Array(encrypted),
+      };
+    })
+  );
 
   const db = await openVaultDb();
   await new Promise<void>((resolve, reject) => {
@@ -111,8 +151,8 @@ export async function saveApprovedOfflineRecords(params: {
     const metaStore = tx.objectStore(STORE_META);
 
     recStore.clear();
-    for (const env of envelopes) {
-      recStore.put(env);
+    for (const env of chunkEnvelopes) {
+      if (env) recStore.put(env);
     }
 
     const meta: OfflineVaultMeta = {
@@ -129,6 +169,11 @@ export async function saveApprovedOfflineRecords(params: {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+
+  decryptedSessionCache.set(
+    cacheScopeKey(params.ownerUid, params.deviceId),
+    params.records
+  );
 }
 
 export async function getOfflineVaultMeta(): Promise<OfflineVaultMeta | null> {
@@ -145,39 +190,61 @@ export async function getOfflineVaultMeta(): Promise<OfflineVaultMeta | null> {
   }
 }
 
+export async function getValidOfflineVaultMeta(
+  ownerUid: string,
+  deviceId: string
+): Promise<OfflineVaultMeta | null> {
+  const meta = await getOfflineVaultMeta();
+  if (!meta || meta.ownerUid !== ownerUid || meta.deviceId !== deviceId) {
+    return null;
+  }
+  return meta;
+}
+
 export async function loadDecryptedOfflineRecords(
   ownerUid: string,
   deviceId: string
 ): Promise<VoterRecord[]> {
-  const meta = await getOfflineVaultMeta();
-  if (!meta || meta.ownerUid !== ownerUid || meta.deviceId !== deviceId) {
-    return [];
-  }
+  const scope = cacheScopeKey(ownerUid, deviceId);
+  const cached = decryptedSessionCache.get(scope);
+  if (cached) return cached;
+
+  const meta = await getValidOfflineVaultMeta(ownerUid, deviceId);
+  if (!meta) return [];
 
   const key = await deriveAesKey(ownerUid, deviceId);
   const dec = new TextDecoder();
   const db = await openVaultDb();
 
-  const envelopes = await new Promise<EncryptedEnvelope[]>((resolve, reject) => {
+  const envelopes = await new Promise<EncryptedChunkEnvelope[]>((resolve, reject) => {
     const tx = db.transaction(STORE_RECORDS, 'readonly');
     const req = tx.objectStore(STORE_RECORDS).getAll();
-    req.onsuccess = () => resolve((req.result as EncryptedEnvelope[]) ?? []);
+    req.onsuccess = () => resolve((req.result as EncryptedChunkEnvelope[]) ?? []);
     req.onerror = () => reject(req.error);
   });
 
-  const results: VoterRecord[] = [];
-  for (const env of envelopes) {
-    try {
-      const plain = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: new Uint8Array(env.iv) },
-        key,
-        new Uint8Array(env.ciphertext)
-      );
-      results.push(JSON.parse(dec.decode(plain)) as VoterRecord);
-    } catch {
-      // Skip records that fail device/user key verification
-    }
-  }
+  envelopes.sort((a, b) => a.chunkIndex - b.chunkIndex);
+
+  const decryptedChunks = await Promise.all(
+    envelopes.map(async (env) => {
+      try {
+        const iv = new Uint8Array(env.iv);
+        const ciphertext = new Uint8Array(env.ciphertext);
+        const plain = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv },
+          key,
+          ciphertext
+        );
+        const parsed = JSON.parse(dec.decode(plain));
+        return Array.isArray(parsed) ? (parsed as VoterRecord[]) : [];
+      } catch {
+        return [] as VoterRecord[];
+      }
+    })
+  );
+
+  const results = decryptedChunks.flat();
+  decryptedSessionCache.set(scope, results);
   return results;
 }
 
@@ -223,6 +290,7 @@ export async function clearPendingOfflineChanges(): Promise<void> {
 }
 
 export async function clearOfflineVault(): Promise<void> {
+  clearDecryptedMemoryCache();
   const db = await openVaultDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([STORE_RECORDS, STORE_META, STORE_PENDING], 'readwrite');

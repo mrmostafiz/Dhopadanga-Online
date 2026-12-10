@@ -40,6 +40,7 @@ import {
   setMemorySessionToken,
 } from './lib/api.ts';
 import { auth, logOutFirebase } from './lib/firebase.ts';
+import { clearDecryptedMemoryCache } from './lib/offline-db.ts';
 import {
   EMPTY_FILTERS,
   type AppLanguage,
@@ -54,13 +55,31 @@ import {
 
 export default function App() {
   const isOnline = useOnlineStatus();
-  const [lang, setLang] = useState<AppLanguage>('bn');
-  const [theme, setTheme] = useState<AppTheme>('light');
+  const [lang, setLang] = useState<AppLanguage>(() => {
+    try {
+      return window.localStorage.getItem('vlps_lang') === 'en' ? 'en' : 'bn';
+    } catch {
+      return 'bn';
+    }
+  });
+  const [theme, setTheme] = useState<AppTheme>(() => {
+    try {
+      return window.localStorage.getItem('vlps_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
   const [user, setUser] = useState<AuthUser | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [page, setPage] = useState<AppPage>('dashboard');
   const [filters, setFilters] = useState<SearchFilters>(EMPTY_FILTERS);
-  const [maskOnScreen, setMaskOnScreen] = useState(false);
+  const [maskOnScreen, setMaskOnScreen] = useState(() => {
+    try {
+      return window.localStorage.getItem('vlps_mask') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [selectedVoter, setSelectedVoter] = useState<VoterRecord | null>(null);
   const [modalVoter, setModalVoter] = useState<VoterRecord | null>(null);
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
@@ -71,7 +90,28 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem('vlps_theme', theme);
+    } catch {
+      // Ignore storage failures
+    }
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('vlps_lang', lang);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [lang]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('vlps_mask', maskOnScreen ? '1' : '0');
+    } catch {
+      // Ignore storage failures
+    }
+  }, [maskOnScreen]);
 
   useEffect(() => {
     let active = true;
@@ -121,8 +161,11 @@ export default function App() {
       }
       await logOutFirebase().catch(() => {});
     } finally {
+      clearDecryptedMemoryCache();
       setMemorySessionToken(null);
       setUser(null);
+      setBookmarks([]);
+      setGroups([]);
       setPage('dashboard');
       setSelectedVoter(null);
       setModalVoter(null);
@@ -132,16 +175,20 @@ export default function App() {
   const bookmarkedVoterIds = new Set(bookmarks.map((b) => b.voterId));
 
   const handleToggleBookmark = async (voter: VoterRecord) => {
-    const existing = bookmarks.find((b) => b.voterId === voter.id);
-    if (existing) {
-      await apiFetch(`/api/bookmarks/${existing.id}`, { method: 'DELETE' });
-    } else {
-      await apiFetch('/api/bookmarks', {
-        method: 'POST',
-        body: JSON.stringify({ voterId: voter.id, note: '' }),
-      });
+    try {
+      const existing = bookmarks.find((b) => b.voterId === voter.id);
+      if (existing) {
+        await apiFetch(`/api/bookmarks/${existing.id}`, { method: 'DELETE' });
+      } else {
+        await apiFetch('/api/bookmarks', {
+          method: 'POST',
+          body: JSON.stringify({ voterId: voter.id, note: '' }),
+        });
+      }
+      refreshBookmarks();
+    } catch {
+      // Ignore transient network errors on quick bookmark toggle
     }
-    refreshBookmarks();
   };
 
   const handleSaveBookmark = async (
@@ -356,6 +403,7 @@ export default function App() {
             <DashboardView
               key={dataRevision}
               lang={lang}
+              user={user}
               isOnline={isOnline}
               onNavigate={setPage}
               onOpenVoter={handleOpenVoter}
@@ -367,6 +415,7 @@ export default function App() {
               lang={lang}
               user={user}
               isOnline={isOnline}
+              dataRevision={dataRevision}
               mode={page}
               filters={filters}
               setFilters={setFilters}

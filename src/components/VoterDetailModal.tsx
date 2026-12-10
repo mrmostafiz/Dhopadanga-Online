@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bookmark,
   Briefcase,
@@ -55,6 +55,8 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingBookmark, setSavingBookmark] = useState(false);
+  const [modalError, setModalError] = useState('');
   const [bookmarkNote, setBookmarkNote] = useState('');
   const [bookmarkGroupId, setBookmarkGroupId] = useState<string>('');
   const [showBookmarkBox, setShowBookmarkBox] = useState(false);
@@ -69,9 +71,41 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
     occupation: voter.occupation || '',
     houseAddress: voter.houseAddress || '',
     parentsStatus: voter.parentsStatus,
+    gender: voter.gender || 'male',
     area: voter.area,
     wardNo: voter.wardNo,
+    unionMunicipality: voter.unionMunicipality,
+    upazila: voter.upazila,
+    district: voter.district,
   });
+
+  useEffect(() => {
+    setForm({
+      voterNameBn: voter.voterNameBn,
+      voterNameEn: voter.voterNameEn || '',
+      voterNo: voter.voterNo,
+      serialNo: voter.serialNo,
+      fatherName: voter.fatherName || '',
+      motherName: voter.motherName || '',
+      dateOfBirth: voter.dateOfBirth || '',
+      occupation: voter.occupation || '',
+      houseAddress: voter.houseAddress || '',
+      parentsStatus: voter.parentsStatus,
+      gender: voter.gender || 'male',
+      area: voter.area,
+      wardNo: voter.wardNo,
+      unionMunicipality: voter.unionMunicipality,
+      upazila: voter.upazila,
+      district: voter.district,
+    });
+    setModalError('');
+  }, [voter]);
+
+  useEffect(() => {
+    setEditing(false);
+    setShowBookmarkBox(false);
+    setModalError('');
+  }, [voter.id]);
 
   const canEdit =
     (user.role === 'admin' || user.permissions.canImportOcr) &&
@@ -90,6 +124,7 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setModalError('');
     try {
       const res = await apiFetch<{ record: VoterRecord }>(`/api/voters/${voter.id}`, {
         method: 'PATCH',
@@ -97,6 +132,8 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
       });
       onUpdated(res.record);
       setEditing(false);
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Failed to save changes.');
     } finally {
       setSaving(false);
     }
@@ -104,12 +141,20 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
 
   const handleBookmarkSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSaveBookmark(
-      voter.id,
-      bookmarkGroupId ? Number(bookmarkGroupId) : null,
-      bookmarkNote
-    );
-    setShowBookmarkBox(false);
+    setSavingBookmark(true);
+    setModalError('');
+    try {
+      await onSaveBookmark(
+        voter.id,
+        bookmarkGroupId ? Number(bookmarkGroupId) : null,
+        bookmarkNote
+      );
+      setShowBookmarkBox(false);
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Failed to save bookmark.');
+    } finally {
+      setSavingBookmark(false);
+    }
   };
 
   const cardBody = (
@@ -176,6 +221,12 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
         </div>
       </div>
 
+      {modalError && (
+        <div className="no-print mx-5 mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
+          {modalError}
+        </div>
+      )}
+
       {showBookmarkBox && (
         <form
           onSubmit={handleBookmarkSubmit}
@@ -188,7 +239,7 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
               className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
             >
               <option value="">
-                {lang === 'bn' ? 'কোনো গ্রুপ ছাড়া' : 'No group'}
+                {lang === 'bn' ? 'কোনো গ্রুপ ছাড়া' : 'No group'}
               </option>
               {groups.map((g) => (
                 <option key={g.id} value={String(g.id)}>
@@ -206,9 +257,10 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
           </div>
           <button
             type="submit"
-            className="rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
+            disabled={savingBookmark}
+            className="rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
           >
-            {t.detail.saveBookmark}
+            {savingBookmark ? t.common.loading : t.detail.saveBookmark}
           </button>
         </form>
       )}
@@ -230,6 +282,17 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
             </div>
             <div>
               <label className="font-semibold text-slate-600 dark:text-slate-300">
+                {lang === 'bn' ? 'নাম (ইংরেজি)' : 'Name (English)'}
+              </label>
+              <input
+                type="text"
+                value={form.voterNameEn}
+                onChange={(e) => setForm({ ...form, voterNameEn: e.target.value })}
+                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-slate-600 dark:text-slate-300">
                 {t.detail.voterNo}
               </label>
               <input
@@ -237,6 +300,18 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
                 required
                 value={form.voterNo}
                 onChange={(e) => setForm({ ...form, voterNo: e.target.value })}
+                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-tabular dark:border-slate-700 dark:bg-slate-800"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-slate-600 dark:text-slate-300">
+                {t.search.serialNo}
+              </label>
+              <input
+                type="text"
+                required
+                value={form.serialNo}
+                onChange={(e) => setForm({ ...form, serialNo: e.target.value })}
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-tabular dark:border-slate-700 dark:bg-slate-800"
               />
             </div>
@@ -264,6 +339,35 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
             </div>
             <div>
               <label className="font-semibold text-slate-600 dark:text-slate-300">
+                {t.search.parentsStatus}
+              </label>
+              <select
+                value={form.parentsStatus}
+                onChange={(e) => setForm({ ...form, parentsStatus: e.target.value })}
+                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
+              >
+                <option value="both_alive">{t.search.bothAlive}</option>
+                <option value="father_deceased">{t.search.fatherDeceased}</option>
+                <option value="mother_deceased">{t.search.motherDeceased}</option>
+                <option value="both_deceased">{t.search.bothDeceased}</option>
+              </select>
+            </div>
+            <div>
+              <label className="font-semibold text-slate-600 dark:text-slate-300">
+                {t.search.selectGender}
+              </label>
+              <select
+                value={form.gender}
+                onChange={(e) => setForm({ ...form, gender: e.target.value })}
+                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
+              >
+                <option value="male">{t.search.male}</option>
+                <option value="female">{t.search.female}</option>
+                <option value="other">{t.search.other}</option>
+              </select>
+            </div>
+            <div>
+              <label className="font-semibold text-slate-600 dark:text-slate-300">
                 {t.detail.dob}
               </label>
               <input
@@ -282,6 +386,28 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
                 value={form.occupation}
                 onChange={(e) => setForm({ ...form, occupation: e.target.value })}
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-slate-600 dark:text-slate-300">
+                {t.search.selectArea}
+              </label>
+              <input
+                type="text"
+                value={form.area}
+                onChange={(e) => setForm({ ...form, area: e.target.value })}
+                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-slate-600 dark:text-slate-300">
+                {t.search.ward}
+              </label>
+              <input
+                type="text"
+                value={form.wardNo}
+                onChange={(e) => setForm({ ...form, wardNo: e.target.value })}
+                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-tabular dark:border-slate-700 dark:bg-slate-800"
               />
             </div>
           </div>
@@ -307,9 +433,9 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
             <button
               type="submit"
               disabled={saving}
-              className="rounded-xl bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 cursor-pointer"
+              className="rounded-xl bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
             >
-              {t.detail.saveChanges}
+              {saving ? t.common.loading : t.detail.saveChanges}
             </button>
           </div>
         </form>
@@ -410,7 +536,7 @@ export const VoterDetailModal: React.FC<VoterDetailModalProps> = ({
               <span>{t.detail.adminArea}</span>
             </div>
             <span className="text-right font-medium text-slate-900 dark:text-white leading-relaxed">
-              {voter.area}, {lang === 'bn' ? 'ওয়ার্ড' : 'Ward'}{' '}
+              {voter.area}, {lang === 'bn' ? 'ওয়ার্ড' : 'Ward'}{' '}
               {toDisplayDigits(voter.wardNo, lang)}, {voter.unionMunicipality},{' '}
               {voter.upazila}, {voter.district}
             </span>

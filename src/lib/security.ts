@@ -95,12 +95,63 @@ const EN_TO_BN_DIGITS: Record<string, string> = {
   '9': '৯',
 };
 
+export function normalizeBengaliText(input: string): string {
+  return input
+    .replace(/[\u200B\uFEFF]/g, '')
+    // Recompose split e-kar + aa-kar / length-mark artifacts from OCR before NFC
+    .replace(/\u09C7\u09BE/g, '\u09CB')
+    .replace(/\u09C7\u09D7/g, '\u09CC')
+    // Normalize common "মো:" / "মোঃ" variants to standard "মোঃ"
+    .replace(/(^|\s)মো[:;](?=\s|$)/g, '$1মোঃ')
+    .normalize('NFC')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
 export function normalizeDigitsToEn(input: string): string {
-  return input.replace(/[০-৯]/g, (d) => BN_TO_EN_DIGITS[d] ?? d);
+  return input.normalize('NFC').replace(/[০-৯]/g, (d) => BN_TO_EN_DIGITS[d] ?? d);
 }
 
 export function toBanglaDigits(input: string | number): string {
   return String(input).replace(/[0-9]/g, (d) => EN_TO_BN_DIGITS[d] ?? d);
+}
+
+export function normalizeDobFormat(input: string): string {
+  const en = normalizeDigitsToEn(input).trim();
+  if (!en) return '';
+  const match = en.match(/^(\d{1,2})[./\-](\d{1,2})[./\-](\d{2,4})$/);
+  if (!match) return en;
+  const dd = match[1].padStart(2, '0');
+  const mm = match[2].padStart(2, '0');
+  let yyyy = match[3];
+  if (yyyy.length === 2) {
+    yyyy = Number(yyyy) > 25 ? `19${yyyy}` : `20${yyyy}`;
+  }
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+export function computeAgeFromDob(dob: string | null | undefined): number | null {
+  if (!dob) return null;
+  const en = normalizeDigitsToEn(dob).trim();
+  const m = en.match(/^(\d{1,2})[./\-](\d{1,2})[./\-](\d{4})$/);
+  if (!m) return null;
+  const day = Number(m[1]);
+  const month = Number(m[2]);
+  const year = Number(m[3]);
+  if (year < 1900 || year > new Date().getFullYear() || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const now = new Date();
+  let age = now.getFullYear() - year;
+  const mDiff = now.getMonth() + 1 - month;
+  if (mDiff < 0 || (mDiff === 0 && now.getDate() < day)) {
+    age -= 1;
+  }
+  return age >= 0 && age <= 130 ? age : null;
+}
+
+export function escapeLikePattern(val: string): string {
+  return val.replace(/[\\%_]/g, '\\$&');
 }
 
 export function parseSerialNumber(serial: string): number {
@@ -110,8 +161,9 @@ export function parseSerialNumber(serial: string): number {
 }
 
 export function buildSearchText(fields: Array<string | null | undefined>): string {
-  const joined = fields.filter(Boolean).join(' ').toLowerCase();
+  const joined = normalizeBengaliText(fields.filter(Boolean).join(' ')).toLowerCase();
   const withEnDigits = normalizeDigitsToEn(joined);
+  if (withEnDigits === joined) return joined;
   return `${joined} ${withEnDigits}`.trim();
 }
 

@@ -17,8 +17,8 @@ import { apiFetch, getOrCreateDeviceId } from '../lib/api.ts';
 import {
   clearOfflineVault,
   clearPendingOfflineChanges,
-  getOfflineVaultMeta,
   getPendingOfflineChanges,
+  getValidOfflineVaultMeta,
   saveApprovedOfflineRecords,
   type OfflineVaultMeta,
 } from '../lib/offline-db.ts';
@@ -113,32 +113,52 @@ export const UserManagementView: React.FC<{
   };
 
   const handleToggleActive = async (u: AuthUser) => {
-    await apiFetch(`/api/admin/users/${u.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive: !u.isActive }),
-    });
-    loadAll();
+    setError('');
+    try {
+      await apiFetch(`/api/admin/users/${u.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !u.isActive }),
+      });
+      loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update status.');
+    }
   };
 
   const handleRoleChange = async (u: AuthUser, role: string) => {
-    await apiFetch(`/api/admin/users/${u.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ role }),
-    });
-    loadAll();
+    setError('');
+    try {
+      await apiFetch(`/api/admin/users/${u.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ role }),
+      });
+      loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update role.');
+    }
   };
 
   const handleDeleteUser = async (id: number) => {
-    await apiFetch(`/api/admin/users/${id}`, { method: 'DELETE' });
-    loadAll();
+    setError('');
+    try {
+      await apiFetch(`/api/admin/users/${id}`, { method: 'DELETE' });
+      loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete user.');
+    }
   };
 
   const handleRevokeDevice = async (d: DeviceSessionItem) => {
-    await apiFetch(`/api/admin/devices/${d.id}/revoke`, {
-      method: 'POST',
-      body: JSON.stringify({ isRevoked: !d.isRevoked }),
-    });
-    loadAll();
+    setError('');
+    try {
+      await apiFetch(`/api/admin/devices/${d.id}/revoke`, {
+        method: 'POST',
+        body: JSON.stringify({ isRevoked: !d.isRevoked }),
+      });
+      loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update device.');
+    }
   };
 
   return (
@@ -149,7 +169,7 @@ export const UserManagementView: React.FC<{
         </h1>
         <p className="text-xs text-slate-500 mt-1">
           {lang === 'bn'
-            ? 'নতুন ইউজার তৈরি, রোল ও অনুমতি নির্ধারণ, অ্যাকাউন্ট সক্রিয়/নিষ্ক্রিয় এবং ডিভাইস অ্যাক্সেস বাতিল'
+            ? 'নতুন ইউজার তৈরি, রোল ও অনুমতি নির্ধারণ, অ্যাকাউন্ট সক্রিয়/নিষ্ক্রিয় এবং ডিভাইস অ্যাক্সেস বাতিল'
             : 'Create authorized users, assign roles & permissions, toggle activation, and revoke device access'}
         </p>
       </div>
@@ -371,7 +391,7 @@ export const UserManagementView: React.FC<{
               >
                 {d.isRevoked
                   ? lang === 'bn'
-                    ? 'পুনরায় অনুমোদন দিন'
+                    ? 'পুনরায় অনুমোদন দিন'
                     : 'Restore Access'
                   : lang === 'bn'
                     ? 'ডিভাইস বাতিল করুন'
@@ -468,20 +488,26 @@ export const ProfileView: React.FC<{
 }> = ({ lang, user }) => {
   const [newPassword, setNewPassword] = useState('');
   const [msg, setMsg] = useState('');
+  const [errMsg, setErrMsg] = useState('');
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setMsg('');
-    await apiFetch('/api/auth/change-password', {
-      method: 'POST',
-      body: JSON.stringify({ newPassword }),
-    });
-    setNewPassword('');
-    setMsg(
-      lang === 'bn'
-        ? 'পাসওয়ার্ড সফলভাবে আপডেট হয়েছে।'
-        : 'Password updated successfully.'
-    );
+    setErrMsg('');
+    try {
+      await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ newPassword }),
+      });
+      setNewPassword('');
+      setMsg(
+        lang === 'bn'
+          ? 'পাসওয়ার্ড সফলভাবে আপডেট হয়েছে।'
+          : 'Password updated successfully.'
+      );
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to update password.');
+    }
   };
 
   return (
@@ -531,6 +557,7 @@ export const ProfileView: React.FC<{
           placeholder="New password (min 8 chars)"
           className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-800"
         />
+        {errMsg && <p className="text-xs text-red-600 font-semibold">{errMsg}</p>}
         {msg && <p className="text-xs text-blue-700 font-semibold">{msg}</p>}
         <button
           type="submit"
@@ -628,7 +655,7 @@ export const SettingsView: React.FC<{
         <div className="flex items-center justify-between gap-4 border-t border-slate-100 pt-4 dark:border-slate-800">
           <div>
             <p className="text-sm font-semibold">
-              {lang === 'bn' ? 'ডিফল্ট গোপনীয়তা মাস্কিং' : 'Default Screen Masking'}
+              {lang === 'bn' ? 'ডিফল্ট গোপনীয়তা মাস্কিং' : 'Default Screen Masking'}
             </p>
             <p className="text-xs text-slate-500">
               {lang === 'bn'
@@ -674,7 +701,7 @@ export const OfflineStatusView: React.FC<{
 
   const refreshLocalState = async () => {
     const [meta, pending] = await Promise.all([
-      getOfflineVaultMeta(),
+      getValidOfflineVaultMeta(user.uid, getOrCreateDeviceId()),
       getPendingOfflineChanges(),
     ]);
     setVaultMeta(meta);
@@ -735,9 +762,14 @@ export const OfflineStatusView: React.FC<{
   };
 
   const handleWipeVault = async () => {
-    await clearOfflineVault();
-    await refreshLocalState();
-    setMsg(lang === 'bn' ? 'লোকাল ভল্ট মুছে ফেলা হয়েছে।' : 'Local offline vault wiped.');
+    setError('');
+    try {
+      await clearOfflineVault();
+      await refreshLocalState();
+      setMsg(lang === 'bn' ? 'লোকাল ভল্ট মুছে ফেলা হয়েছে।' : 'Local offline vault wiped.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not clear offline vault.');
+    }
   };
 
   return (
